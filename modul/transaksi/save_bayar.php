@@ -735,29 +735,7 @@ function getOpeningPaymentData(
         0
     );
 
-    /* Sama seperti invoice: hormati settlement terakhir dari sisa_after. */
-    $stmtLatestOpening = mysqli_prepare(
-        $conn,
-        "SELECT sisa_after
-         FROM detail_bayar
-         WHERE payment_source = 'OPENING'
-           AND opening_id = ?
-         ORDER BY id DESC
-         LIMIT 1
-         FOR UPDATE"
-    );
-
-    mysqli_stmt_bind_param($stmtLatestOpening, 'i', $openingId);
-    mysqli_stmt_execute($stmtLatestOpening);
-    $latestOpeningRow = mysqli_fetch_assoc(mysqli_stmt_get_result($stmtLatestOpening));
-    mysqli_stmt_close($stmtLatestOpening);
-
-    if ($latestOpeningRow && $latestOpeningRow['sisa_after'] !== null) {
-        $latestSisaAfter = max((float)$latestOpeningRow['sisa_after'], 0);
-        $row['sisa_opening'] = min($baseSisaOpening, $latestSisaAfter);
-    } else {
-        $row['sisa_opening'] = $baseSisaOpening;
-    }
+    $row['sisa_opening'] = $baseSisaOpening;
 
     return $row;
 }

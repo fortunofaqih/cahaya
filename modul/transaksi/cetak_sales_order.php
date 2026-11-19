@@ -832,7 +832,34 @@ if (
      * REVISI: Item dengan Harga/Kg = 0 tetap ditampilkan,
      * termasuk customer SLONTONG PP dengan Price Unit dan Price = 0.
      * Rule existing untuk Harga/Kg = 1 tetap dipertahankan.
+     // ============================================================
+    // SKIP item "PANJANG" sisa pecahan konversi:
+    // Qty = 1 KG, tidak punya harga, subtotal 0.
+    // PENGECUALIAN: customer / inventory mengandung "SLONTONG"
+    // tetap ditampilkan sesuai rule revisi existing.
+    // ============================================================
      */
+   
+    $uom_pack_upper = strtoupper(trim((string)$uom_pack_raw));
+
+    $customer_name_upper  = strtoupper(trim((string)($h['customer'] ?? '')));
+    $inventory_name_upper = strtoupper(trim((string)($detail_so['inventory_name'] ?? '')));
+
+    $is_slontong =
+        strpos($customer_name_upper, 'SLONTONG') !== false
+        || strpos($inventory_name_upper, 'SLONTONG') !== false;
+
+    $is_sisa_panjang =
+        abs($qty_raw - 1) < 0.00001          // Qty = 1
+        && $uom_pack_upper === 'KG'          // UoM Pack = KG
+        && $price_raw <= 0                   // price kosong
+        && $price_unit_raw <= 0              // price_unit kosong
+        && $subtotal_raw <= 0                // subtotal kosong
+        && !$is_slontong;                    // bukan SLONTONG
+
+    if ($is_sisa_panjang) {
+        continue;
+    }
     if (abs($harga_kg - 1) < 0.00001) {
         continue;
     }

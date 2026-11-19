@@ -396,37 +396,15 @@ $sqlOpening = "
               AND db.opening_id = cob.opening_id
         ), 0) AS paid_amount,
 
-        LEAST(
-            GREATEST(
-                ABS(cob.opening_balance)
-                - COALESCE((
-                    SELECT SUM(ABS(COALESCE(db2.bayar_amount, 0)))
-                    FROM detail_bayar db2
-                    WHERE db2.payment_source = 'OPENING'
-                      AND db2.opening_id = cob.opening_id
-                ), 0),
-                0
-            ),
-            COALESCE(
-                (
-                    SELECT GREATEST(COALESCE(db3.sisa_after, 0), 0)
-                    FROM detail_bayar db3
-                    WHERE db3.payment_source = 'OPENING'
-                      AND db3.opening_id = cob.opening_id
-                    ORDER BY db3.id DESC
-                    LIMIT 1
-                ),
-                GREATEST(
-                    ABS(cob.opening_balance)
-                    - COALESCE((
-                        SELECT SUM(ABS(COALESCE(db4.bayar_amount, 0)))
-                        FROM detail_bayar db4
-                        WHERE db4.payment_source = 'OPENING'
-                          AND db4.opening_id = cob.opening_id
-                    ), 0),
-                    0
-                )
-            )
+        GREATEST(
+            ABS(cob.opening_balance)
+            - COALESCE((
+                SELECT SUM(ABS(COALESCE(db2.bayar_amount, 0)))
+                FROM detail_bayar db2
+                WHERE db2.payment_source = 'OPENING'
+                  AND db2.opening_id = cob.opening_id
+            ), 0),
+            0
         ) AS sisa_opening,
 
         COALESCE((

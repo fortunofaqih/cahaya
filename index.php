@@ -65,6 +65,13 @@ switch ($page) {
 
     // --- MODUL MASTER DATA ---
     case 'customer':
+         echo '<script>document.getElementById("ksoRouteLoading").hidden = false;</script>';
+
+        $ksoOutputBuffer = ob_get_status();
+        if (ob_get_level() === 1 && ($ksoOutputBuffer['name'] ?? '') === 'default output handler') {
+            ob_end_flush();
+        }
+        flush();
         include 'modul/master/customer.php';
         break;
     case 'import_customer':
@@ -86,6 +93,13 @@ switch ($page) {
         include 'modul/master/sales.php';
         break;
     case 'inventory':
+         echo '<script>document.getElementById("ksoRouteLoading").hidden = false;</script>';
+
+        $ksoOutputBuffer = ob_get_status();
+        if (ob_get_level() === 1 && ($ksoOutputBuffer['name'] ?? '') === 'default output handler') {
+            ob_end_flush();
+        }
+        flush();
         include 'modul/master/inventory.php';
         break;
     case 'category':
@@ -154,6 +168,14 @@ switch ($page) {
         include 'modul/transaksi/cetak_rekap_sales_order.php';
         break;
 	 case 'kartu_stok_order_customer':
+        echo '<script>document.getElementById("ksoRouteLoading").hidden = false;</script>';
+
+        $ksoOutputBuffer = ob_get_status();
+        if (ob_get_level() === 1 && ($ksoOutputBuffer['name'] ?? '') === 'default output handler') {
+            ob_end_flush();
+        }
+        flush();
+
         include 'modul/transaksi/kartu_stok_order_customer.php';
         break;
     case 'cetak_kartu_stok_order_customer':
@@ -199,6 +221,13 @@ switch ($page) {
         include 'modul/transaksi/cetak_kartu_piutang.php';
         break;
     case 'pembayaran':
+         echo '<script>document.getElementById("ksoRouteLoading").hidden = false;</script>';
+
+        $ksoOutputBuffer = ob_get_status();
+        if (ob_get_level() === 1 && ($ksoOutputBuffer['name'] ?? '') === 'default output handler') {
+            ob_end_flush();
+        }
+        flush();
         include 'modul/transaksi/pembayaran.php';
         break;
     case 'add_bayar':
@@ -227,6 +256,13 @@ switch ($page) {
         include 'modul/transaksi/cetak_aging_piutang_global.php';
         break;
     case 'cetak_aging_piutang_detail':
+         echo '<script>document.getElementById("ksoRouteLoading").hidden = false;</script>';
+
+        $ksoOutputBuffer = ob_get_status();
+        if (ob_get_level() === 1 && ($ksoOutputBuffer['name'] ?? '') === 'default output handler') {
+            ob_end_flush();
+        }
+        flush();
         include 'modul/transaksi/cetak_aging_piutang_detail.php';
         break;
 	    case 'return_invoice':

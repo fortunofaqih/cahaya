@@ -169,6 +169,15 @@ function addThreeUom(
 ) {
     addQtyByUom($bucket, $qty, $uom);
     addQtyByUom($bucket, $qtyPack, $uomPack);
+
+    $packUnit = strtoupper(trim((string)$uomPack));
+    $detailUnit = strtoupper(trim((string)$uomDetail));
+
+    // UOM yang sama memakai Qty Pack jika terisi, supaya tidak dihitung dua kali.
+    if ($packUnit !== '' && $packUnit === $detailUnit && abs((float)($qtyPack ?? 0)) >= 0.00001) {
+        return;
+    }
+
     addQtyByUom($bucket, $qtyDetail, $uomDetail);
 }
 

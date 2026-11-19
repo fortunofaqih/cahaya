@@ -172,8 +172,96 @@ $groupLabels = [
             .sidebar.collapse.show { display: block; }
         }
     </style>
+    <style>
+        #ksoRouteLoading[hidden] { display: none; }
+        #ksoRouteLoading {
+            position: fixed;
+            inset: 0;
+            z-index: 1060;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(15, 23, 42, .40);
+        }
+        .kso-route-loading-card {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 16px 22px;
+            border-radius: 8px;
+            background: #fff;
+            color: #212529;
+            box-shadow: 0 6px 24px rgba(0, 0, 0, .18);
+            font-weight: 600;
+        }
+        .kso-route-loading-spinner {
+            width: 22px;
+            height: 22px;
+            border: 3px solid #dbe3ef;
+            border-top-color: #0d6efd;
+            border-radius: 50%;
+            animation: ksoRouteSpin .75s linear infinite;
+        }
+        @keyframes ksoRouteSpin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) {
+            .kso-route-loading-spinner { animation: none; }
+        }
+    </style>
 </head>
 <body>
+
+<div id="ksoRouteLoading" hidden>
+    <div class="kso-route-loading-card" role="status">
+        <span class="kso-route-loading-spinner" aria-hidden="true"></span>
+        <span>Memuat halaman...</span>
+    </div>
+</div>
+<script>
+(function () {
+    var overlay = document.getElementById('ksoRouteLoading');
+
+    // Sembunyikan juga saat hasil error selesai dirender atau saat kembali lewat riwayat.
+    function hideLoading() { overlay.hidden = true; }
+    document.addEventListener('DOMContentLoaded', hideLoading, { once: true });
+    window.addEventListener('pageshow', function (event) {
+        if (event.persisted) hideLoading();
+    });
+
+    document.addEventListener('click', function (event) {
+        if (event.defaultPrevented || event.button !== 0 ||
+            event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+
+        var link = event.target.closest && event.target.closest('#sidebarMenu a[href]');
+        if (!link || link.hasAttribute('download') || link.hasAttribute('data-no-page-loading') ||
+            (link.target && link.target.toLowerCase() !== '_self')) return;
+
+        var href = link.getAttribute('href').trim();
+        if (!href || href.charAt(0) === '#') return;
+
+        var destination;
+        try {
+            destination = new URL(href, document.baseURI);
+        } catch (error) {
+            return;
+        }
+        var indexPage = new URL('index.php', document.baseURI);
+        if (destination.origin !== window.location.origin ||
+            destination.pathname !== indexPage.pathname) return;
+
+        var params = destination.searchParams;
+        var page = (params.get('page') || '').trim();
+        // Jangan tampilkan loading untuk rute cetak, ekspor, AJAX, atau aksi file.
+        if (params.has('download') || params.has('action') || params.has('delete') ||
+            /^(?:cetak|print|export|download|ajax|get)(?:[-_]|$)/i.test(page)) return;
+
+        var current = new URL(window.location.href);
+        if (destination.hash && destination.pathname === current.pathname &&
+            destination.search === current.search) return;
+
+        overlay.hidden = false;
+    });
+})();
+</script>
 
 <!-- ====================================================================== -->
 <!-- NAVBAR ATAS -->

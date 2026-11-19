@@ -718,6 +718,7 @@ $migrationCutoffSql = mysqli_real_escape_string(
 
 /* Temp result per customer supaya finalisasi ringan. */
 $calc = [];
+$hasPeriodActivity = [];
 foreach ($masterCustomers as $cid => $m) {
     $calc[$cid] = [
         'pre_invoice' => 0.0,
@@ -740,6 +741,9 @@ foreach ($masterCustomers as $cid => $m) {
         'credit_b_61_90' => 0.0,
         'credit_b_lebih' => 0.0,
         'credit_bjt' => 0.0,
+        'cp_credit_b_1_30' => 0.0,
+        'cp_credit_b_31_60' => 0.0,
+        'cp_credit_b_61_90' => 0.0,
         'unused_titip_cutoff' => 0.0,
         'unused_titip_before' => 0.0,
         'unused_titip_end' => 0.0,
@@ -748,6 +752,11 @@ foreach ($masterCustomers as $cid => $m) {
         'b_61_90' => 0.0,
         'b_lebih' => 0.0,
         'belum_jatuh_tempo' => 0.0,
+        'post_base_b_1_30' => 0.0,
+        'post_base_b_31_60' => 0.0,
+        'post_base_b_61_90' => 0.0,
+        'post_base_b_lebih' => 0.0,
+        'post_base_bjt' => 0.0,
     ];
 }
 
@@ -779,238 +788,148 @@ $bucket1Limit = 30;
 $bucket2Limit = 60;
 $bucket3Limit = 90;
 
-$sqlInvoiceAgg = "
-WITH latest_opening AS (
-    SELECT cob.customer_id, cob.opening_date, cob.opening_balance
-    FROM customer_opening_balance cob
-    INNER JOIN (
-        SELECT customer_id, MAX(opening_id) AS opening_id
-        FROM customer_opening_balance
-        WHERE LOWER(COALESCE(status, 'Active')) = 'active'
-          AND opening_date <= ?
-        GROUP BY customer_id
-    ) x ON x.opening_id = cob.opening_id
-),
-titip_use AS (
-    SELECT
-        ref_no AS bayar_no,
-        customer_id,
-        MIN(titip_date) AS titip_date
-    FROM detail_titip
-    WHERE UPPER(COALESCE(transaction_type,'')) = 'PAKAI'
-      AND COALESCE(ref_no,'') <> ''
-    GROUP BY ref_no, customer_id
-),
-invoice_calc AS (
-    /*
-     * SOURCE OF TRUTH NILAI INVOICE:
-     * det_invoice.total, fallback det_invoice.subtotal.
-     */
-    SELECT
-        di.invoice_no,
-        ROUND(
-            COALESCE(
-                SUM(
-                    CASE
-                        WHEN COALESCE(di.total, 0) > 0
-                            THEN COALESCE(di.total, 0)
-                        ELSE COALESCE(di.subtotal, 0)
-                    END
-                ),
-                0
-            ),
-            0
-        ) AS gross
-    FROM det_invoice di
-    GROUP BY di.invoice_no
-),
-pay_inv AS (
-    SELECT
-        db.invoice_no,
-        SUM(
-            CASE
-                WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) = 'RETURN'
-                  OR (
-                        LOWER(TRIM(COALESCE(hb.keterangan, ''))) = 'retur'
-                    AND COALESCE(TRIM(db.return_id), '') <> ''
-                  )
-                THEN 0
-                ELSE
-                    CASE
-                        WHEN hb.bayar_date <= ? THEN
-                            CASE
-                                WHEN COALESCE(db.cash_amount, 0) > 0
-                                    THEN COALESCE(db.cash_amount, 0)
-                                ELSE GREATEST(
-                                    COALESCE(db.bayar_amount, 0) - COALESCE(db.titip_amount, 0),
-                                    0
-                                )
-                            END
-                        ELSE 0
-                    END
-                    +
-                    CASE
-                        WHEN COALESCE(tu.titip_date, hb.bayar_date) <= ?
-                            THEN COALESCE(db.titip_amount, 0)
-                        ELSE 0
-                    END
-            END
-        ) AS paid_total
-    FROM detail_bayar db
-    INNER JOIN head_bayar hb
-        ON hb.bayar_no = db.bayar_no
-    LEFT JOIN titip_use tu
-        ON tu.bayar_no = db.bayar_no
-       AND tu.customer_id = hb.customer_id
-    WHERE COALESCE(db.invoice_no, '') <> ''
-      AND UPPER(COALESCE(db.invoice_no, '')) NOT LIKE '%CP-MCP%'
-      AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
-    GROUP BY db.invoice_no
-),
-return_inv AS (
-    SELECT
-        hri.invoice_no,
-        SUM(COALESCE(hri.return_amount, 0)) AS return_total
-    FROM head_retur_invoice hri
-    WHERE hri.return_date <= ?
-      AND LOWER(COALESCE(hri.status, 'Open')) <> 'cancelled'
-      AND COALESCE(hri.invoice_no, '') <> ''
-      AND UPPER(COALESCE(hri.invoice_no, '')) NOT LIKE '%CP-MCP%'
-      AND UPPER(COALESCE(hri.shipping_no, '')) NOT LIKE '%CP-MCP%'
-    GROUP BY hri.invoice_no
-),
-inv_base AS (
-    SELECT
-        hi.customer_id,
-        hi.invoice_no,
-        hi.invoice_date,
-        DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY) AS due_date,
-        lo.opening_date,
-        COALESCE(ic.gross, 0) AS gross,
-        COALESCE(pi.paid_total, 0) AS paid_total,
-        COALESCE(ri.return_total, 0) AS return_total
+/*
+ * Pisahkan sumber invoice, pembayaran dan retur. Filter Semua/Pelanggan/Kota/
+ * Grup memakai dataset invoice yang sama. Master customer yang sudah difilter
+ * menjadi satu-satunya penyaring customer saat agregasi ke laporan.
+ */
+$sqlInvoiceRows = "
+    SELECT hi.customer_id, hi.invoice_no, hi.invoice_date,
+           DATEDIFF(CAST(? AS DATE), DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+           ROUND(COALESCE(SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
+                                   ELSE COALESCE(di.subtotal, 0) END), 0), 0) AS gross
     FROM head_invoice hi
-    INNER JOIN m_customer mc
-        ON mc.customer_id = hi.customer_id
-       AND COALESCE(mc.is_active, 'Checked') = 'Checked'
-    LEFT JOIN latest_opening lo
-        ON lo.customer_id = hi.customer_id
-    LEFT JOIN invoice_calc ic
-        ON ic.invoice_no = hi.invoice_no
-    LEFT JOIN pay_inv pi
-        ON pi.invoice_no = hi.invoice_no
-    LEFT JOIN return_inv ri
-        ON ri.invoice_no = hi.invoice_no
-    WHERE hi.invoice_date >= '2026-08-01'
-      AND hi.invoice_date <= ?
+    JOIN m_customer mc ON mc.customer_id = hi.customer_id
+        AND COALESCE(mc.is_active, 'Checked') = 'Checked'
+    LEFT JOIN det_invoice di ON di.invoice_no = hi.invoice_no
+    WHERE hi.invoice_date >= CAST(? AS DATE)
+      AND hi.invoice_date <= CAST(? AS DATE)
       AND UPPER(COALESCE(hi.invoice_no, '')) NOT LIKE '%CP-MCP%'
+    GROUP BY hi.customer_id, hi.invoice_no, hi.invoice_date, hi.days
 ";
+$stmtInvoiceRows = mysqli_prepare($conn, $sqlInvoiceRows);
+mysqli_stmt_bind_param($stmtInvoiceRows, 'sss', $asOfDate, $postCutoffDate, $endDate);
+mysqli_stmt_execute($stmtInvoiceRows);
+$resInvoiceRows = mysqli_stmt_get_result($stmtInvoiceRows);
 
-$invoiceAggParams = [$cutoffDate, $endDate, $endDate, $endDate, $endDate];
-$invoiceAggTypes = 'sssss';
+$invoiceSourceRows = [];
+while ($row = mysqli_fetch_assoc($resInvoiceRows)) {
+    $invoiceCustomerId = trim((string)$row['customer_id']);
+    if (!isset($masterCustomers[$invoiceCustomerId])) continue;
+    $invoiceSourceRows[] = $row;
+}
+mysqli_stmt_close($stmtInvoiceRows);
 
-if ($filterBy === 'grup' && $filterValue !== '') {
-    $sqlInvoiceAgg .= " AND COALESCE(mc.area_code, '') = ? ";
-    $invoiceAggParams[] = $filterValue;
-    $invoiceAggTypes .= 's';
-} elseif ($filterBy === 'kota' && $filterValue !== '') {
-    $sqlInvoiceAgg .= " AND COALESCE(NULLIF(mc.city, ''), 'TANPA KOTA') = ? ";
-    $invoiceAggParams[] = $filterValue;
-    $invoiceAggTypes .= 's';
-} elseif ($filterBy === 'pelanggan' && $filterValue !== '') {
-    $sqlInvoiceAgg .= " AND mc.customer_id = ? ";
-    $invoiceAggParams[] = $filterValue;
-    $invoiceAggTypes .= 's';
+$invoicePaidByNo = [];
+$invoiceReturnByNo = [];
+if (!empty($invoiceSourceRows)) {
+    /*
+     * Pertahankan definisi BAYAR invoice existing: cash dibatasi bayar_date,
+     * titip memakai tanggal PAKAI atau bayar_date, dan RETURN bukan cash.
+     * Kanonisasi invoice_no melalui head_invoice agar key sama dengan bruto.
+     */
+    $sqlInvoicePaidRows = "
+        SELECT hi.invoice_no,
+               SUM(CASE
+                   WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) = 'RETURN'
+                     OR (LOWER(TRIM(COALESCE(hb.keterangan, ''))) = 'retur'
+                         AND COALESCE(TRIM(db.return_id), '') <> '') THEN 0
+                   ELSE
+                       CASE WHEN hb.bayar_date <= CAST(? AS DATE)
+                            THEN CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                                      ELSE GREATEST(COALESCE(db.bayar_amount, 0)
+                                           - COALESCE(db.titip_amount, 0), 0) END
+                            ELSE 0 END
+                       + CASE WHEN COALESCE(tu.titip_date, hb.bayar_date) <= CAST(? AS DATE)
+                              THEN COALESCE(db.titip_amount, 0) ELSE 0 END
+               END) AS paid_total
+        FROM detail_bayar db
+        JOIN head_bayar hb ON hb.bayar_no = db.bayar_no
+        JOIN head_invoice hi ON hi.invoice_no = db.invoice_no
+        LEFT JOIN (
+            SELECT ref_no, customer_id, MIN(titip_date) AS titip_date
+            FROM detail_titip
+            WHERE UPPER(COALESCE(transaction_type, '')) = 'PAKAI'
+              AND COALESCE(ref_no, '') <> ''
+            GROUP BY ref_no, customer_id
+        ) tu ON tu.ref_no = db.bayar_no AND tu.customer_id = hb.customer_id
+        WHERE hi.invoice_date >= CAST(? AS DATE) AND hi.invoice_date <= CAST(? AS DATE)
+          AND COALESCE(db.invoice_no, '') <> ''
+          AND UPPER(COALESCE(db.invoice_no, '')) NOT LIKE '%CP-MCP%'
+          AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
+        GROUP BY hi.customer_id, hi.invoice_no
+    ";
+    $stmtInvoicePaidRows = mysqli_prepare($conn, $sqlInvoicePaidRows);
+    mysqli_stmt_bind_param($stmtInvoicePaidRows, 'ssss', $endDate, $endDate, $postCutoffDate, $endDate);
+    mysqli_stmt_execute($stmtInvoicePaidRows);
+    $resInvoicePaidRows = mysqli_stmt_get_result($stmtInvoicePaidRows);
+    while ($row = mysqli_fetch_assoc($resInvoicePaidRows)) {
+        $invoicePaidByNo[(string)$row['invoice_no']] = (float)$row['paid_total'];
+    }
+    mysqli_stmt_close($stmtInvoicePaidRows);
+
+    $sqlInvoiceReturnRows = "
+        SELECT hi.invoice_no, SUM(COALESCE(hri.return_amount, 0)) AS return_total
+        FROM head_retur_invoice hri
+        JOIN head_invoice hi ON hi.invoice_no = hri.invoice_no
+        WHERE hri.return_date <= CAST(? AS DATE)
+          AND hi.invoice_date >= CAST(? AS DATE) AND hi.invoice_date <= CAST(? AS DATE)
+          AND LOWER(COALESCE(hri.status, 'Open')) <> 'cancelled'
+          AND COALESCE(hri.invoice_no, '') <> ''
+          AND UPPER(COALESCE(hri.invoice_no, '')) NOT LIKE '%CP-MCP%'
+          AND UPPER(COALESCE(hri.shipping_no, '')) NOT LIKE '%CP-MCP%'
+        GROUP BY hi.customer_id, hi.invoice_no
+    ";
+    $stmtInvoiceReturnRows = mysqli_prepare($conn, $sqlInvoiceReturnRows);
+    mysqli_stmt_bind_param($stmtInvoiceReturnRows, 'sss', $endDate, $postCutoffDate, $endDate);
+    mysqli_stmt_execute($stmtInvoiceReturnRows);
+    $resInvoiceReturnRows = mysqli_stmt_get_result($stmtInvoiceReturnRows);
+    while ($row = mysqli_fetch_assoc($resInvoiceReturnRows)) {
+        $invoiceReturnByNo[(string)$row['invoice_no']] = (float)$row['return_total'];
+    }
+    mysqli_stmt_close($stmtInvoiceReturnRows);
 }
 
-$sqlInvoiceAgg .= "
-),
-eligible AS (
-    /*
-     * Semua invoice riil tetap dihitung.
-     * Manual opening adalah adjustment tambahan dan tidak menjadi boundary
-     * yang menghapus invoice sebelum opening_date.
-     */
-    SELECT
-        *,
-        (gross - paid_total - return_total) AS outstanding
-    FROM inv_base
-)
-SELECT
-    customer_id,
-    SUM(CASE WHEN invoice_date < ? THEN gross ELSE 0 END) AS pre_invoice,
-    SUM(CASE WHEN invoice_date BETWEEN ? AND ? THEN gross ELSE 0 END) AS period_invoice,
+$postBaselineInvoiceBuckets = [
+    'b_1_30' => 'post_base_b_1_30',
+    'b_31_60' => 'post_base_b_31_60',
+    'b_61_90' => 'post_base_b_61_90',
+    'b_lebih' => 'post_base_b_lebih',
+    'belum_jatuh_tempo' => 'post_base_bjt',
+];
+foreach ($invoiceSourceRows as $row) {
+    $cid = trim((string)$row['customer_id']);
+    $invoiceNo = (string)$row['invoice_no'];
+    $invoiceDate = (string)$row['invoice_date'];
+    $gross = (float)$row['gross'];
+    if ($invoiceDate < $startDate) {
+        $calc[$cid]['pre_invoice'] += $gross;
+    } else {
+        $calc[$cid]['period_invoice'] += $gross;
+        $hasPeriodActivity[$cid] = true;
+    }
 
-    SUM(CASE
-        WHEN outstanding < 0 THEN outstanding
-        WHEN outstanding > 0
-         AND DATEDIFF(?, due_date) > {$bucket3Limit} THEN outstanding
-        ELSE 0 END
-    ) AS b_lebih,
-
-    SUM(CASE
-        WHEN outstanding > 0
-         AND DATEDIFF(?, due_date) BETWEEN 61 AND {$bucket3Limit}
-        THEN outstanding ELSE 0 END
-    ) AS b_61_90,
-
-    SUM(CASE
-        WHEN outstanding > 0
-         AND DATEDIFF(?, due_date) BETWEEN 31 AND {$bucket2Limit}
-        THEN outstanding ELSE 0 END
-    ) AS b_31_60,
-
-    SUM(CASE
-        WHEN outstanding > 0
-         AND DATEDIFF(?, due_date) BETWEEN 1 AND {$bucket1Limit}
-        THEN outstanding ELSE 0 END
-    ) AS b_1_30,
-
-    SUM(CASE
-        WHEN outstanding > 0
-         AND DATEDIFF(?, due_date) <= 0
-        THEN outstanding ELSE 0 END
-    ) AS belum_jatuh_tempo
-FROM eligible
-GROUP BY customer_id
-";
-
-/*
- * Placeholder setelah CTE inv_base:
- * 1 = pre_invoice startDate
- * 2 = period_invoice startDate, endDate
- * 1 = b_lebih asOfDate
- * 1 = b_61_90 asOfDate
- * 1 = b_31_60 asOfDate
- * 1 = b_1_30 asOfDate
- * 1 = belum_jatuh_tempo asOfDate
- * Total = 8 placeholder.
- */
-$invoiceAggParams[] = $startDate;
-$invoiceAggParams[] = $startDate;
-$invoiceAggParams[] = $endDate;
-$invoiceAggParams[] = $asOfDate;
-$invoiceAggParams[] = $asOfDate;
-$invoiceAggParams[] = $asOfDate;
-$invoiceAggParams[] = $asOfDate;
-$invoiceAggParams[] = $asOfDate;
-$invoiceAggTypes .= 'ssssssss';
-
-$stmtInvoiceAgg = mysqli_prepare($conn, $sqlInvoiceAgg);
-mysqli_stmt_bind_param($stmtInvoiceAgg, $invoiceAggTypes, ...$invoiceAggParams);
-mysqli_stmt_execute($stmtInvoiceAgg);
-$resInvoiceAgg = mysqli_stmt_get_result($stmtInvoiceAgg);
-
-while ($r = mysqli_fetch_assoc($resInvoiceAgg)) {
-    $cid = trim((string)($r['customer_id'] ?? ''));
-    if (!isset($calc[$cid])) {
+    $outstanding = $gross - ($invoicePaidByNo[$invoiceNo] ?? 0.0)
+                          - ($invoiceReturnByNo[$invoiceNo] ?? 0.0);
+    if ($outstanding < 0.0) {
+        $bucketKey = 'b_lebih';
+    } elseif ($outstanding > 0.0 && $row['overdue_days'] !== null) {
+        $late = (int)$row['overdue_days'];
+        $bucketKey = $late <= 0 ? 'belum_jatuh_tempo'
+            : ($late <= $bucket1Limit ? 'b_1_30'
+            : ($late <= $bucket2Limit ? 'b_31_60'
+            : ($late <= $bucket3Limit ? 'b_61_90' : 'b_lebih')));
+    } else {
         continue;
     }
-    foreach (['pre_invoice','period_invoice','b_lebih','b_61_90','b_31_60','b_1_30','belum_jatuh_tempo'] as $k) {
-        $calc[$cid][$k] = (float)($r[$k] ?? 0);
+    $calc[$cid][$bucketKey] += $outstanding;
+    if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)
+        && $invoiceDate >= $bucketPostBaselineDate
+    ) {
+        $calc[$cid][$postBaselineInvoiceBuckets[$bucketKey]] += $outstanding;
     }
 }
-mysqli_stmt_close($stmtInvoiceAgg);
+unset($invoiceSourceRows, $invoicePaidByNo, $invoiceReturnByNo);
 
 /* ============================================================
  * VERIFIKASI OUTSTANDING PER-INVOICE UNTUK CUSTOMER TANPA BASELINE
@@ -1092,63 +1011,10 @@ mysqli_stmt_close($stmtVerifiedCurrentNotDue);
 /* ============================================================
  * 3A. BUCKET INVOICE POST MIGRATION BASELINE
  * ============================================================
- * Clone query invoice production agar seluruh rule pay_inv / retur / titip /
- * filter tetap IDENTIK. Satu-satunya perubahan adalah boundary invoice untuk
- * komposisi bucket: 01-Aug-2026 -> 01-Sep-2026.
- *
- * pre_invoice / period_invoice dari query clone DIABAIKAN.
+ * Bucket post-baseline sudah diisi dari dataset invoice yang sama di atas.
+ * Batas awal post-baseline tetap menggunakan $bucketPostBaselineDate.
  */
 if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
-    /*
-     * Jangan clone query dengan str_replace boundary secara implisit.
-     * Buat boundary post-baseline eksplisit pada copy query production.
-     *
-     * Tujuan:
-     * - invoice <= 31-Aug tetap diwakili migration baseline;
-     * - invoice >= 01-Sep dihitung per invoice dari gross - payment invoice
-     *   terkait - retur invoice terkait;
-     * - bucket tetap memakai due_date production.
-     *
-     * Ini penting untuk payment yang menunjuk invoice tertentu. Contoh AR PLASTIK:
-     * payment September ke invoice Agustus tidak boleh mengurangi invoice
-     * September lain yang belum jatuh tempo.
-     */
-    $sqlInvoiceBucketPostBaseline = $sqlInvoiceAgg;
-    $postBoundaryNeedle = "hi.invoice_date >= '2026-08-01'";
-    $postBoundaryReplacement = "hi.invoice_date >= '" . $bucketPostBaselineDate . "'";
-
-    if (strpos($sqlInvoiceBucketPostBaseline, $postBoundaryNeedle) !== false) {
-        $sqlInvoiceBucketPostBaseline = str_replace(
-            $postBoundaryNeedle,
-            $postBoundaryReplacement,
-            $sqlInvoiceBucketPostBaseline
-        );
-    }
-
-    $stmtInvoiceBucketPostBaseline = mysqli_prepare($conn, $sqlInvoiceBucketPostBaseline);
-    mysqli_stmt_bind_param(
-        $stmtInvoiceBucketPostBaseline,
-        $invoiceAggTypes,
-        ...$invoiceAggParams
-    );
-    mysqli_stmt_execute($stmtInvoiceBucketPostBaseline);
-    $resInvoiceBucketPostBaseline = mysqli_stmt_get_result($stmtInvoiceBucketPostBaseline);
-
-    while ($r = mysqli_fetch_assoc($resInvoiceBucketPostBaseline)) {
-        $cid = trim((string)($r['customer_id'] ?? ''));
-        if (!isset($calc[$cid])) {
-            continue;
-        }
-
-        $calc[$cid]['post_base_b_1_30'] = (float)($r['b_1_30'] ?? 0);
-        $calc[$cid]['post_base_b_31_60'] = (float)($r['b_31_60'] ?? 0);
-        $calc[$cid]['post_base_b_61_90'] = (float)($r['b_61_90'] ?? 0);
-        $calc[$cid]['post_base_b_lebih'] = (float)($r['b_lebih'] ?? 0);
-        $calc[$cid]['post_base_bjt'] = (float)($r['belum_jatuh_tempo'] ?? 0);
-    }
-
-    mysqli_stmt_close($stmtInvoiceBucketPostBaseline);
-
     /*
      * REV7 TAHAP 2 - SOURCE-AWARE RECOVERY POST-BASELINE
      * ----------------------------------------------------------
@@ -1469,7 +1335,8 @@ $sqlInvoiceCorrection = "
             WHEN ic.correction_date BETWEEN ? AND ?
             THEN COALESCE(ic.correction_amount,0)
             ELSE 0
-        END),0) AS period_invoice_correction
+        END),0) AS period_invoice_correction,
+        MAX(ic.correction_date) AS last_correction_date
 
     FROM invoice_correction ic
     INNER JOIN m_customer mc
@@ -1521,11 +1388,99 @@ while ($r = mysqli_fetch_assoc($resInvoiceCorrection)) {
         continue;
     }
 
+    if ((string)($r['last_correction_date'] ?? '') >= $startDate) {
+        $hasPeriodActivity[$cid] = true;
+    }
     $calc[$cid]['pre_invoice_correction'] =
         (float)($r['pre_invoice_correction'] ?? 0);
 
     $calc[$cid]['period_invoice_correction'] =
         (float)($r['period_invoice_correction'] ?? 0);
+}
+
+/* Histori per dokumen untuk bucket khusus Koreksi Invoice. Rumus saldo tetap. */
+$correctionAgeBuckets = [];
+if (!empty($masterCustomers)) {
+    $sqlCorrectionAge = "
+        SELECT ic.customer_id, ic.correction_date,
+               -ic.correction_amount AS credit_amount,
+               COALESCE(p.used_before, 0) AS used_before,
+               COALESCE(p.used_end, 0) AS used_end
+        FROM invoice_correction ic
+        JOIN m_customer mc ON mc.customer_id = ic.customer_id
+            AND COALESCE(mc.is_active, 'Checked') = 'Checked'
+        LEFT JOIN (
+            SELECT hb.customer_id, db.correction_id,
+                   SUM(CASE WHEN hb.bayar_date < ? THEN ABS(COALESCE(db.bayar_amount, 0))
+                            ELSE 0 END) AS used_before,
+                   SUM(ABS(COALESCE(db.bayar_amount, 0))) AS used_end
+            FROM detail_bayar db
+            JOIN head_bayar hb ON hb.bayar_no = db.bayar_no
+            WHERE hb.bayar_date >= ? AND hb.bayar_date <= ?
+              AND db.correction_id > 0
+              AND UPPER(TRIM(COALESCE(db.payment_source, ''))) = 'CORRECTION'
+              AND UPPER(COALESCE(db.invoice_no, '')) NOT LIKE '%CP-MCP%'
+              AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
+              AND COALESCE(db.opening_id, 0) = 0
+            GROUP BY hb.customer_id, db.correction_id
+        ) p ON p.customer_id = ic.customer_id AND p.correction_id = ic.correction_id
+        WHERE ic.correction_date >= ? AND ic.correction_date <= ?
+          AND LOWER(COALESCE(ic.status, 'Active')) = 'active'
+          AND ic.correction_amount < 0
+    ";
+    $correctionAgeParams = [$startDate, $postCutoffDate, $endDate, $postCutoffDate, $endDate];
+    $correctionAgeTypes = 'sssss';
+    if ($filterValue !== '') {
+        $correctionAgeFilters = [
+            'grup' => " AND COALESCE(mc.area_code, '') = ? ",
+            'kota' => " AND COALESCE(NULLIF(mc.city, ''), 'TANPA KOTA') = ? ",
+            'pelanggan' => " AND mc.customer_id = ? ",
+        ];
+        if (isset($correctionAgeFilters[$filterBy])) {
+            $sqlCorrectionAge .= $correctionAgeFilters[$filterBy];
+            $correctionAgeParams[] = $filterValue;
+            $correctionAgeTypes .= 's';
+        }
+    }
+    $stmtCorrectionAge = mysqli_prepare($conn, $sqlCorrectionAge);
+    mysqli_stmt_bind_param($stmtCorrectionAge, $correctionAgeTypes, ...$correctionAgeParams);
+    mysqli_stmt_execute($stmtCorrectionAge);
+    $correctionAgeResult = mysqli_stmt_get_result($stmtCorrectionAge);
+    $reportMonthIndex = $tahun * 12 + $bulan;
+    $correctionAgeKeys = [
+        'belum_jatuh_tempo', 'b_1_30', 'b_31_60', 'b_61_90', 'b_lebih',
+    ];
+    while ($row = mysqli_fetch_assoc($correctionAgeResult)) {
+        $creditCid = trim((string)$row['customer_id']);
+        if (!isset($masterCustomers[$creditCid])) continue;
+        if (!isset($correctionAgeBuckets[$creditCid])) {
+            $correctionAgeBuckets[$creditCid] = [
+                'valid' => true, 'gross_before' => 0.0, 'gross_period' => 0.0,
+                'before' => 0.0, 'used_period' => 0.0, 'end' => 0.0,
+                'buckets' => array_fill_keys($correctionAgeKeys, 0.0),
+            ];
+        }
+        $creditDate = (string)$row['correction_date'];
+        $creditGross = (float)$row['credit_amount'];
+        $usedBefore = (float)$row['used_before'];
+        $usedEnd = (float)$row['used_end'];
+        $isHistorical = $creditDate < $startDate;
+        if ($usedEnd > $creditGross + 0.0001 || (!$isHistorical && $usedBefore > 0.0001)) {
+            $correctionAgeBuckets[$creditCid]['valid'] = false;
+            continue;
+        }
+        $remaining = max($creditGross - $usedEnd, 0.0);
+        $creditMonthIndex = (int)substr($creditDate, 0, 4) * 12 + (int)substr($creditDate, 5, 2);
+        $creditAgeKey = $correctionAgeKeys[min(4, max(0, $reportMonthIndex - $creditMonthIndex))];
+        $correctionAgeBuckets[$creditCid][$isHistorical ? 'gross_before' : 'gross_period'] += $creditGross;
+        if ($isHistorical) {
+            $correctionAgeBuckets[$creditCid]['before'] += $creditGross - $usedBefore;
+        }
+        $correctionAgeBuckets[$creditCid]['used_period'] += $usedEnd - $usedBefore;
+        $correctionAgeBuckets[$creditCid]['end'] += $remaining;
+        $correctionAgeBuckets[$creditCid]['buckets'][$creditAgeKey] -= $remaining;
+    }
+    mysqli_stmt_close($stmtCorrectionAge);
 }
 
 mysqli_stmt_close($stmtInvoiceCorrection);
@@ -1916,7 +1871,13 @@ SUM(CASE
             END
         )
     ELSE 0
-END) AS orphan_total
+END) AS orphan_total,
+
+MAX(CASE
+    WHEN cash_date <= ?
+     AND (is_opening_target = 0 OR opening_effect_piutang = 1)
+    THEN cash_date
+END) AS last_effective_payment_date
 
 FROM pay_base
 GROUP BY customer_id
@@ -1932,7 +1893,8 @@ $payAggParams[] = $endDate;
 $payAggParams[] = $endDate;
 $payAggParams[] = $endDate;
 $payAggParams[] = $endDate;
-$payAggTypes .= 'ssssssssss';
+$payAggParams[] = $endDate;
+$payAggTypes .= 'sssssssssss';
 
 $stmtPayAgg = mysqli_prepare($conn, $sqlPayAgg);
 mysqli_stmt_bind_param($stmtPayAgg, $payAggTypes, ...$payAggParams);
@@ -1943,6 +1905,9 @@ while ($r = mysqli_fetch_assoc($resPayAgg)) {
     $cid = trim((string)($r['customer_id'] ?? ''));
     if (!isset($calc[$cid])) {
         continue;
+    }
+    if ((string)($r['last_effective_payment_date'] ?? '') >= $startDate) {
+        $hasPeriodActivity[$cid] = true;
     }
     foreach (['pre_cash','pre_titip','period_cash','period_titip','opening_target_total','orphan_total'] as $k) {
         $calc[$cid][$k] = (float)($r[$k] ?? 0);
@@ -2184,6 +2149,7 @@ $migrationOpeningSigned = [];
  * Formula 1 tidak disentuh.
  */
 $historicalReturnSettlementAbs = [];
+$historicalCpMcpSignedFullSettlement = [];
 $historicalCpMcpZeroMarkerSettlementAbs = [];
 
 if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
@@ -2422,15 +2388,23 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
     $sqlHistoricalReturnSettlement = "
         SELECT
             hb.customer_id,
-            SUM(COALESCE(hri.return_amount, 0)) AS settlement_amount,
+            SUM(CASE WHEN ABS(COALESCE(db.bayar_amount, 0)) <= 0.0001
+                     THEN COALESCE(hri.return_amount, 0) ELSE 0 END) AS settlement_amount,
             SUM(CASE
-                WHEN UPPER(COALESCE(hri.invoice_no, '')) LIKE '%CP-MCP%'
-                  OR UPPER(COALESCE(hri.shipping_no, '')) LIKE '%CP-MCP%'
-                THEN CASE
-                    WHEN ABS(COALESCE(hri.grand_total, 0)) > 0.0001
-                    THEN ABS(hri.grand_total)
-                    ELSE ABS(COALESCE(hri.return_amount, 0))
-                END
+                WHEN COALESCE(db.bayar_amount, 0) < -0.0001
+                 AND ABS(COALESCE(hri.grand_total, 0) + db.bayar_amount) <= 0.0001
+                 AND (UPPER(COALESCE(hri.invoice_no, '')) LIKE '%CP-MCP%'
+                      OR UPPER(COALESCE(hri.shipping_no, '')) LIKE '%CP-MCP%')
+                THEN ABS(db.bayar_amount)
+                ELSE 0
+            END) AS cp_mcp_signed_full_settlement,
+            SUM(CASE
+                WHEN ABS(COALESCE(db.bayar_amount, 0)) <= 0.0001
+                 AND (UPPER(COALESCE(hri.invoice_no, '')) LIKE '%CP-MCP%'
+                      OR UPPER(COALESCE(hri.shipping_no, '')) LIKE '%CP-MCP%')
+                THEN CASE WHEN ABS(COALESCE(hri.grand_total, 0)) > 0.0001
+                          THEN ABS(hri.grand_total)
+                          ELSE ABS(COALESCE(hri.return_amount, 0)) END
                 ELSE 0
             END) AS cp_mcp_settlement_amount
         FROM detail_bayar db
@@ -2450,7 +2424,7 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
           AND hb.bayar_date <= ?
           AND hri.return_date <= ?
           AND LOWER(COALESCE(hri.status, 'Open')) <> 'cancelled'
-          AND ABS(COALESCE(db.bayar_amount, 0)) <= 0.0001
+          AND COALESCE(db.bayar_amount, 0) <= 0.0001
           AND ABS(COALESCE(db.cash_amount, 0)) <= 0.0001
           AND ABS(COALESCE(db.titip_amount, 0)) <= 0.0001
     ";
@@ -2492,6 +2466,7 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
         if ($hrsCid === '' || !isset($bucketBaselineMap[$hrsCid])) {
             continue;
         }
+        $historicalCpMcpSignedFullSettlement[$hrsCid] = (float)$hrs['cp_mcp_signed_full_settlement'];
         $historicalReturnSettlementAbs[$hrsCid] =
             (float)($historicalReturnSettlementAbs[$hrsCid] ?? 0)
             + abs((float)($hrs['settlement_amount'] ?? 0));
@@ -2679,7 +2654,8 @@ $sqlUnusedTitip = "
             WHEN dt.titip_date <= ?
             THEN COALESCE(dt.amount_in,0) - COALESCE(dt.amount_out,0)
             ELSE 0
-        END),0) AS unused_titip_end
+        END),0) AS unused_titip_end,
+        MAX(dt.titip_date) AS last_titip_date
     FROM detail_titip dt
     INNER JOIN m_customer mc
         ON mc.customer_id = dt.customer_id
@@ -2719,6 +2695,10 @@ while ($ut = mysqli_fetch_assoc($resUnusedTitip)) {
     $cid = trim((string)($ut['customer_id'] ?? ''));
     if (!isset($calc[$cid])) {
         continue;
+    }
+
+    if ((string)($ut['last_titip_date'] ?? '') >= $startDate) {
+        $hasPeriodActivity[$cid] = true;
     }
 
     /*
@@ -2970,7 +2950,41 @@ SELECT
         WHEN is_unused_credit = 1
          AND return_date < DATE_SUB(?, INTERVAL 3 MONTH)
         THEN remaining_credit_value ELSE 0 END
-    ) AS credit_b_lebih
+    ) AS credit_b_lebih,
+
+    SUM(CASE
+        WHEN is_unused_credit = 1
+         AND (
+              UPPER(COALESCE(invoice_no, '')) LIKE '%CP-MCP%'
+              OR UPPER(COALESCE(shipping_no, '')) LIKE '%CP-MCP%'
+         )
+         AND return_date >= DATE_SUB(?, INTERVAL 1 MONTH)
+         AND return_date < ?
+        THEN remaining_credit_value ELSE 0 END
+    ) AS cp_credit_b_1_30,
+
+    SUM(CASE
+        WHEN is_unused_credit = 1
+         AND (
+              UPPER(COALESCE(invoice_no, '')) LIKE '%CP-MCP%'
+              OR UPPER(COALESCE(shipping_no, '')) LIKE '%CP-MCP%'
+         )
+         AND return_date >= DATE_SUB(?, INTERVAL 2 MONTH)
+         AND return_date < DATE_SUB(?, INTERVAL 1 MONTH)
+        THEN remaining_credit_value ELSE 0 END
+    ) AS cp_credit_b_31_60,
+
+    SUM(CASE
+        WHEN is_unused_credit = 1
+         AND (
+              UPPER(COALESCE(invoice_no, '')) LIKE '%CP-MCP%'
+              OR UPPER(COALESCE(shipping_no, '')) LIKE '%CP-MCP%'
+         )
+         AND return_date >= DATE_SUB(?, INTERVAL 3 MONTH)
+         AND return_date < DATE_SUB(?, INTERVAL 2 MONTH)
+        THEN remaining_credit_value ELSE 0 END
+    ) AS cp_credit_b_61_90,
+    MAX(return_date) AS last_return_date
 FROM applicable
 GROUP BY customer_id
 ";
@@ -3001,7 +3015,11 @@ $returnAggParams[] = $startDate;
 /* credit_b_lebih */
 $returnAggParams[] = $startDate;
 
-$returnAggTypes .= 'sssssssssssssss';
+/* cp_credit_b_1_30, cp_credit_b_31_60, cp_credit_b_61_90 */
+for ($cpCreditDateParam = 0; $cpCreditDateParam < 6; $cpCreditDateParam++) {
+    $returnAggParams[] = $startDate;
+}
+$returnAggTypes .= 'sssssssssssssssssssss';
 
 $stmtReturnAgg = mysqli_prepare($conn, $sqlReturnAgg);
 mysqli_stmt_bind_param($stmtReturnAgg, $returnAggTypes, ...$returnAggParams);
@@ -3013,6 +3031,9 @@ while ($r = mysqli_fetch_assoc($resReturnAgg)) {
     if (!isset($calc[$cid])) {
         continue;
     }
+    if ((string)($r['last_return_date'] ?? '') >= $startDate) {
+        $hasPeriodActivity[$cid] = true;
+    }
     foreach ([
         'pre_return',
         'period_return',
@@ -3023,7 +3044,10 @@ while ($r = mysqli_fetch_assoc($resReturnAgg)) {
         'credit_b_1_30',
         'credit_b_31_60',
         'credit_b_61_90',
-        'credit_b_lebih'
+        'credit_b_lebih',
+        'cp_credit_b_1_30',
+        'cp_credit_b_31_60',
+        'cp_credit_b_61_90'
     ] as $k) {
         $calc[$cid][$k] = (float)($r[$k] ?? 0);
     }
@@ -3093,6 +3117,58 @@ while ($cpSource = mysqli_fetch_assoc($resCurrentCpMcpReturn)) {
     }
 }
 mysqli_stmt_close($stmtCurrentCpMcpReturn);
+
+/*
+ * Verifikasi terpisah untuk invoice RISKA yang lunas. Hanya laporan Oktober
+ * untuk customer ini, supaya aturan invoice/retur lainnya tetap utuh.
+ */
+$riskaSettledInvoiceGross = 0.0;
+if ($startDate === '2026-10-01' && isset($masterCustomers['C0000214'])) {
+    $riskaCustomerId = 'C0000214';
+    $riskaInvoiceNo = 'INV/2026/000660';
+    $riskaVerifySql = "
+        SELECT
+            ROUND(COALESCE((
+                SELECT SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
+                                ELSE COALESCE(di.subtotal, 0) END)
+                FROM det_invoice di
+                WHERE di.invoice_no = hi.invoice_no
+            ), 0), 0) AS gross,
+            COALESCE((
+                SELECT SUM(CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                                ELSE GREATEST(COALESCE(db.bayar_amount, 0), 0) END)
+                FROM detail_bayar db
+                JOIN head_bayar hb ON hb.bayar_no = db.bayar_no
+                WHERE db.invoice_no = hi.invoice_no
+                  AND hb.customer_id = ?
+                  AND hb.bayar_date < DATE_ADD(?, INTERVAL 1 DAY)
+                  AND UPPER(TRIM(COALESCE(db.payment_source, ''))) = 'INVOICE'
+                  AND COALESCE(db.titip_amount, 0) = 0
+                  AND COALESCE(TRIM(db.return_id), '') = ''
+                  AND COALESCE(db.opening_id, 0) = 0
+                  AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
+            ), 0) AS paid
+        FROM head_invoice hi
+        WHERE hi.customer_id = ?
+          AND hi.invoice_no = ?
+          AND hi.invoice_date < ?
+        LIMIT 1
+    ";
+    $riskaVerifyStmt = mysqli_prepare($conn, $riskaVerifySql);
+    mysqli_stmt_bind_param(
+        $riskaVerifyStmt, 'sssss', $riskaCustomerId, $endDate,
+        $riskaCustomerId, $riskaInvoiceNo, $startDate
+    );
+    mysqli_stmt_execute($riskaVerifyStmt);
+    $riskaVerification = mysqli_fetch_assoc(mysqli_stmt_get_result($riskaVerifyStmt));
+    if ($riskaVerification
+        && (float)$riskaVerification['gross'] > 0.0
+        && abs((float)$riskaVerification['gross'] - (float)$riskaVerification['paid']) <= 0.01
+    ) {
+        $riskaSettledInvoiceGross = (float)$riskaVerification['gross'];
+    }
+    mysqli_stmt_close($riskaVerifyStmt);
+}
 
 /* ============================================================
  * 6. FINALISASI CARRY-FORWARD PER CUSTOMER
@@ -3325,6 +3401,52 @@ foreach ($masterCustomers as $cid => $m) {
             if ($baselineRemain > 0.0001 && $periodCashForBaseline > 0.0001) {
                 $fallbackOpeningPayment = min($baselineRemain, $periodCashForBaseline);
                 applySignedOpeningPayment($legacyBucket, $fallbackOpeningPayment);
+            }
+
+            /*
+             * Rollover dapat menjumlah kredit Lebih baseline dengan piutang
+             * 61-90 yang bergeser ke Lebih. Jika Lebih lalu habis oleh bayar
+             * opening, penggabungan itu membuat pembayaran memotong 61-90
+             * terlalu banyak. Uji ulang timeline tanpa kredit, lalu simpan
+             * kreditnya terpisah hanya jika hasilnya membuktikan pola ini.
+             */
+            $seedLebihCredit = -(float)$migrationSeed['b_lebih'];
+            $openingForReportMonth = (float)($migrationTimeline[substr($startDate, 0, 7)] ?? 0.0);
+            if (
+                $seedLebihCredit > 0.0001
+                && (float)$migrationSeed['b_1_30'] >= 0.0
+                && (float)$migrationSeed['b_31_60'] >= 0.0
+                && (float)$migrationSeed['b_61_90'] >= 0.0
+                && (float)$migrationSeed['belum_jatuh_tempo'] >= 0.0
+                && !empty($migrationTimeline)
+                && min($migrationTimeline) >= 0.0
+                && $openingForReportMonth > 0.0001
+                && abs($openingForReportMonth - $periodCash) <= 0.0001
+                && $targetedBaselinePaid <= 0.0001
+                && $postBaselineLinkedPaid <= 0.0001
+                && $periodCashForBaseline <= 0.0001
+                && abs((float)$legacyBucket['b_lebih']) <= 0.0001
+                && abs((float)$c['post_base_b_lebih']) <= 0.0001
+                && !isset($bucketReclassMap[$cid])
+            ) {
+                $grossOpeningSeed = $migrationSeed;
+                $grossOpeningSeed['b_lebih'] = 0.0;
+                $grossOpeningBucket = simulateOpeningBuckets(
+                    $grossOpeningSeed,
+                    $asOfDate,
+                    $migrationTimeline
+                );
+
+                if (
+                    abs((float)$grossOpeningBucket['b_lebih']) <= 0.0001
+                    && abs((float)$grossOpeningBucket['b_61_90'] - (float)$legacyBucket['b_61_90'] - $seedLebihCredit) <= 0.0001
+                    && abs((float)$grossOpeningBucket['b_31_60'] - (float)$legacyBucket['b_31_60']) <= 0.0001
+                    && abs((float)$grossOpeningBucket['b_1_30'] - (float)$legacyBucket['b_1_30']) <= 0.0001
+                    && abs((float)$grossOpeningBucket['belum_jatuh_tempo'] - (float)$legacyBucket['belum_jatuh_tempo']) <= 0.0001
+                ) {
+                    $legacyBucket = $grossOpeningBucket;
+                    $legacyBucket['b_lebih'] = -$seedLebihCredit;
+                }
             }
 
             /*
@@ -3888,6 +4010,55 @@ foreach ($masterCustomers as $cid => $m) {
         }
     }
 
+    /*
+     * Bila settlement baseline sudah dinetokan sampai residual Lebih = 0,
+     * sisa retur baru dapat masih menempel di bucket hasil rollover baseline.
+     * Tangani hanya kredit murni: baseline BJT negatif dilunasi penuh oleh
+     * marker CP-MCP, saldo bersih seluruhnya berasal dari retur CP-MCP bulan
+     * berjalan, dan satu-satunya bucket terisi adalah umur rollover baseline.
+     */
+    if (
+        $useMigrationBaseline
+        && $endDate > $bucketBaselineDate
+        && !isset($bucketReclassMap[$cid])
+        && $cpZeroMarkerValue > 0.0001
+        && abs($bLebih) <= 0.0001
+        && abs($bBelumJatuhTempo) <= 0.0001
+        && $akhir < -0.0001
+        && abs($unusedReturnCredit + $akhir) <= 0.0001
+        && abs((float)$c['credit_bjt'] + $akhir) <= 0.0001
+        && abs((float)($currentCpMcpReturnSource[$cid] ?? 0) + $akhir) <= 0.0001
+    ) {
+        $cpBaseline = $bucketBaselineMap[$cid];
+        $cpBaselineBjt = (float)$cpBaseline['belum_jatuh_tempo'];
+        $cpOtherBaseline = abs((float)$cpBaseline['b_1_30'])
+            + abs((float)$cpBaseline['b_31_60'])
+            + abs((float)$cpBaseline['b_61_90'])
+            + abs((float)$cpBaseline['b_lebih']);
+
+        if (
+            $cpOtherBaseline <= 0.0001
+            && abs($cpBaselineBjt + $cpZeroMarkerValue) <= 0.0001
+            && -$akhir <= $cpZeroMarkerValue + 0.0001
+        ) {
+            $cpMonthDistance = (
+                ((int)date('Y', strtotime($startDate)) - (int)date('Y', strtotime($bucketBaselineDate))) * 12
+                + (int)date('n', strtotime($startDate)) - (int)date('n', strtotime($bucketBaselineDate))
+            );
+            $cpAgedBuckets = [1 => $b1, 2 => $b2, 3 => $b3];
+            if (
+                isset($cpAgedBuckets[$cpMonthDistance])
+                && abs($cpAgedBuckets[$cpMonthDistance] - $akhir) <= 0.0001
+                && array_sum(array_map('abs', $cpAgedBuckets)) - abs($akhir) <= 0.0001
+            ) {
+                $cpRolloverVar = [1 => 'b1', 2 => 'b2', 3 => 'b3'][$cpMonthDistance];
+                $cpRestored = $cpAgedBuckets[$cpMonthDistance];
+                $$cpRolloverVar -= $cpRestored;
+                $bBelumJatuhTempo += $cpRestored;
+            }
+        }
+    }
+
     /* OPENING signed negatif yang efektif dan masuk snapshot sebelum
      * baseline dapat meninggalkan umur kredit negatif historis sementara
      * BJT tetap positif. Bersihkan hanya nilai yang terverifikasi dari
@@ -3986,6 +4157,428 @@ foreach ($masterCustomers as $cid => $m) {
         }
     }
 
+    /*
+     * Tanpa baseline, kredit retur CP-MCP historis yang masih tersedia
+     * dapat tertinggal di residual Lebih. Pindahkan hanya sisa retur yang
+     * terverifikasi oleh return_usage, menurut bulan retur (bukan invoice).
+     * Jangan melebihi posisi kredit bersih ataupun residual Lebih negatif.
+     * Jalur bulan berjalan, baseline, dan reklasifikasi manual tetap utuh.
+     */
+    if (
+        !$hasMigrationBaseline
+        && !isset($bucketReclassMap[$cid])
+        && $akhir < -0.0001
+        && $bLebih < -0.0001
+    ) {
+        $cpHistoricalCreditCap = min(-$akhir, -$bLebih);
+        foreach ([
+            'cp_credit_b_1_30' => 'b1',
+            'cp_credit_b_31_60' => 'b2',
+            'cp_credit_b_61_90' => 'b3',
+        ] as $cpCreditKey => $cpBucketVar) {
+            if ($cpHistoricalCreditCap <= 0.0001) {
+                break;
+            }
+            $cpCreditMove = min($cpHistoricalCreditCap, max(0.0, $c[$cpCreditKey]));
+            $$cpBucketVar -= $cpCreditMove;
+            $bLebih += $cpCreditMove;
+            $cpHistoricalCreditCap -= $cpCreditMove;
+        }
+    }
+
+    /*
+     * Dengan baseline, allocator dapat menyerap kredit retur bulan lalu ke
+     * BJT invoice baru karena AKHIR adalah saldo neto. Pulihkan hanya bila
+     * invoice bulan ini seluruhnya belum jatuh tempo dan belum dibayar,
+     * serta selisihnya persis sama dengan sisa retur standalone CP-MCP
+     * dari bulan lalu. Kredit lama ditempatkan di 1-30 sesuai bulan retur.
+     * Bentuk bucket campuran dan reklasifikasi eksplisit tidak disentuh.
+     */
+    $verifiedUnpaidCurrent = $verifiedCurrentNotDue[$cid] ?? null;
+    $previousMonthCpCredit = (float)$c['cp_credit_b_1_30'];
+    if (
+        $useMigrationBaseline
+        && $endDate > $bucketBaselineDate
+        && !isset($bucketReclassMap[$cid])
+        && $verifiedUnpaidCurrent !== null
+        && (int)$verifiedUnpaidCurrent['invoice_count'] > 0
+        && (int)$verifiedUnpaidCurrent['overdue_count'] === 0
+        && (int)$verifiedUnpaidCurrent['return_count'] === 0
+        && abs((float)$verifiedUnpaidCurrent['paid_total']) <= 0.0001
+        && $akhir > 0.0001
+        && $previousMonthCpCredit > 0.0001
+        && abs($unusedReturnCredit - $previousMonthCpCredit) <= 0.0001
+        && abs($b1) + abs($b2) + abs($b3) + abs($bLebih) <= 0.0001
+        && abs($bBelumJatuhTempo - $akhir) <= 0.0001
+    ) {
+        $verifiedGross = (float)$verifiedUnpaidCurrent['gross_total'];
+        $creditToRestore = $verifiedGross - $bBelumJatuhTempo;
+        if (
+            abs($verifiedGross - (float)$verifiedUnpaidCurrent['outstanding_total']) <= 0.0001
+            && abs($verifiedGross - $penjualanNeto) <= 0.0001
+            && abs($verifiedGross - (float)$c['period_invoice']) <= 0.0001
+            && $creditToRestore > 0.0001
+            && abs($creditToRestore - $previousMonthCpCredit) <= 0.0001
+        ) {
+            $b1 -= $creditToRestore;
+            $bBelumJatuhTempo += $creditToRestore;
+        }
+    }
+
+    /*
+     * Jika saldo lama positif habis dibayar bulan ini, jangan wariskan umurnya
+     * ke kredit baru. Pindahkan residual Lebih ke BJT hanya bila seluruh
+     * saldo akhir terbukti berasal dari retur CP-MCP bulan ini yang utuh.
+     */
+    if (
+        !$isExactMigrationClosing
+        && !isset($bucketReclassMap[$cid])
+        && $isCurrentUnusedReturnOnly
+        && $saldoAwal > 0.0001
+        && abs($saldoAwal - $periodCash) <= 0.01
+        && abs($periodTitip) <= 0.01
+        && abs($unusedTitipEnd) <= 0.01
+        && abs((float)$c['period_invoice']) <= 0.01
+        && abs((float)$c['orphan_total']) <= 0.01
+        && $akhir < -0.0001
+        && abs($unusedReturnCredit + $akhir) <= 0.01
+        && abs((float)$c['credit_bjt'] + $akhir) <= 0.01
+        && abs($bLebih - $akhir) <= 0.01
+        && abs($b1) + abs($b2) + abs($b3) + abs($bBelumJatuhTempo) <= 0.01
+    ) {
+        $bBelumJatuhTempo += $bLebih;
+        $bLebih = 0.0;
+    }
+
+    /*
+     * Bila seluruh invoice bulan ini lunas dan kredit awal tidak berubah,
+     * pisahkan kenaikan bersih saldo titip yang masih tersedia bulan ini
+     * dari kredit lama di Lebih. Hanya penyajian bucket, bukan mutasi titip.
+     */
+    if (
+        !$isExactMigrationClosing
+        && !isset($bucketReclassMap[$cid])
+        && $saldoAwal < -0.0001
+        && $periodTitipMovement > 0.0001
+        && abs($periodTitip - $periodTitipMovement) <= 0.0001
+        && abs($periodCash - $penjualanNeto) <= 0.0001
+        && abs($akhir - ($saldoAwal - $periodTitipMovement)) <= 0.0001
+        && (int)($verifiedUnpaidCurrent['invoice_count'] ?? 0) > 0
+        && (int)$verifiedUnpaidCurrent['return_count'] === 0
+        && abs((float)$verifiedUnpaidCurrent['gross_total'] - $penjualanNeto) <= 0.0001
+        && abs((float)$verifiedUnpaidCurrent['outstanding_total']) <= 0.0001
+        && abs((float)$c['period_return']) <= 0.0001
+        && abs((float)$c['period_invoice_correction']) <= 0.0001
+        && abs((float)$c['orphan_total']) <= 0.0001
+        && abs($bLebih - $akhir) <= 0.0001
+        && abs($b1) + abs($b2) + abs($b3) + abs($bBelumJatuhTempo) <= 0.0001
+    ) {
+        $bBelumJatuhTempo -= $periodTitipMovement;
+        $bLebih += $periodTitipMovement;
+    }
+
+    /*
+     * Kredit BJT baseline yang sudah dipakai penuh melalui RETURN signed
+     * tidak boleh meninggalkan pasangan bucket rollover negatif dan Lebih
+     * positif. Bersihkan hanya bila referensi dan nominal pelunasan cocok
+     * dengan seluruh kredit baseline dan pasangan itu saja yang tersisa.
+     */
+    $signedHistoricalSettlement = (float)($historicalCpMcpSignedFullSettlement[$cid] ?? 0);
+    if (
+        $useMigrationBaseline
+        && $endDate > $bucketBaselineDate
+        && !isset($bucketReclassMap[$cid])
+        && $signedHistoricalSettlement > 0.0001
+        && abs($saldoAwal) <= 0.0001
+        && abs($akhir) <= 0.0001
+        && abs($unusedReturnCredit) + abs($unusedTitipEnd) <= 0.0001
+        && abs($bLebih - $signedHistoricalSettlement) <= 0.0001
+        && abs($bBelumJatuhTempo) <= 0.0001
+    ) {
+        $paidCreditSeed = $bucketBaselineMap[$cid];
+        $paidCreditMonth = ((int)date('Y', strtotime($startDate)) - (int)date('Y', strtotime($bucketBaselineDate))) * 12
+            + (int)date('n', strtotime($startDate)) - (int)date('n', strtotime($bucketBaselineDate));
+        $paidCreditBuckets = [1 => $b1, 2 => $b2, 3 => $b3];
+        if (
+            abs((float)$paidCreditSeed['belum_jatuh_tempo'] + $signedHistoricalSettlement) <= 0.0001
+            && abs((float)$paidCreditSeed['b_1_30']) + abs((float)$paidCreditSeed['b_31_60'])
+                + abs((float)$paidCreditSeed['b_61_90']) + abs((float)$paidCreditSeed['b_lebih']) <= 0.0001
+            && isset($paidCreditBuckets[$paidCreditMonth])
+            && abs($paidCreditBuckets[$paidCreditMonth] + $signedHistoricalSettlement) <= 0.0001
+            && abs(array_sum(array_map('abs', $paidCreditBuckets)) - $signedHistoricalSettlement) <= 0.0001
+        ) {
+            $paidCreditVar = [1 => 'b1', 2 => 'b2', 3 => 'b3'][$paidCreditMonth];
+            $$paidCreditVar += $signedHistoricalSettlement;
+            $bLebih -= $signedHistoricalSettlement;
+        }
+    }
+
+    /*
+     * RISKA: hilangkan hanya pasangan bucket bruto dan residual negatif
+     * untuk invoice yang sudah terverifikasi lunas. Kolom transaksi tetap.
+     */
+    if (
+        $cid === 'C0000214'
+        && $riskaSettledInvoiceGross > 0.0
+        && !isset($bucketReclassMap[$cid])
+        && abs($akhir) <= 0.01
+        && abs($b1 - $riskaSettledInvoiceGross) <= 0.01
+        && abs($bLebih + $riskaSettledInvoiceGross) <= 0.01
+        && abs($b2) + abs($b3) + abs($bBelumJatuhTempo) <= 0.01
+    ) {
+        $bLebih += $b1;
+        $b1 = 0.0;
+    }
+
+    /*
+     * Koreksi Invoice tanpa due date mengikuti bulan dokumen asal. Pakai
+     * model ini hanya jika seluruh kredit bisa direkonsiliasi per dokumen,
+     * belum tersaji di bucket lain, dan tidak ada reklasifikasi eksplisit.
+     * Jangan ubah saldo customer / aturan piutang campuran.
+     */
+    $correctionAge = $correctionAgeBuckets[$cid] ?? null;
+    if (
+        !$isExactMigrationClosing
+        && !isset($bucketReclassMap[$cid])
+        && $correctionAge !== null && $correctionAge['valid']
+        && $akhir < -0.0001
+        && abs($openingBalance) + abs((float)$c['pre_invoice']) + abs($periodInvoice)
+            + abs((float)$c['pre_return']) + abs($periodReturn)
+            + abs($unusedReturnCredit) + abs($unusedTitipBefore) + abs($unusedTitipEnd)
+            + abs($periodTitip) + abs((float)$c['orphan_total']) <= 0.0001
+        && abs($correctionAge['gross_before'] + (float)$c['pre_invoice_correction']) <= 0.0001
+        && abs($correctionAge['gross_period'] + $periodInvoiceCorrection) <= 0.0001
+        && abs($penjualanNeto - $periodInvoiceCorrection) <= 0.0001
+        && abs($saldoAwal + $correctionAge['before']) <= 0.0001
+        && abs($periodCash + $correctionAge['used_period']) <= 0.0001
+        && abs($akhir + $correctionAge['end']) <= 0.0001
+        && abs($bLebih - $akhir) <= 0.0001
+        && abs($b1) + abs($b2) + abs($b3) + abs($bBelumJatuhTempo) <= 0.0001
+    ) {
+        $correctionBuckets = $correctionAge['buckets'];
+        $b1 = $correctionBuckets['b_1_30'];
+        $b2 = $correctionBuckets['b_31_60'];
+        $b3 = $correctionBuckets['b_61_90'];
+        $bLebih = $correctionBuckets['b_lebih'];
+        $bBelumJatuhTempo = $correctionBuckets['belum_jatuh_tempo'];
+    }
+
+    /*
+     * Saldo nol dengan bucket bruto campuran: verifikasi setiap invoice
+     * sebelum membuang pasangan bucket positif dan residual Lebih negatif.
+     * Jangan gunakan sekadar saldo neto nol sebagai bukti semua faktur lunas.
+     */
+    if (
+        !$isExactMigrationClosing
+        && !isset($bucketReclassMap[$cid])
+        && !isset($adjustmentMap[$cid])
+        && abs($saldoAwal) + abs($akhir) + abs($openingBalance) <= 0.0001
+        && abs($periodCash - $periodInvoice) + abs($penjualanNeto - $periodInvoice) <= 0.0001
+        && $periodInvoice > 0.0001
+        && abs((float)$c['pre_cash'] - (float)$c['pre_invoice']) <= 0.0001
+        && abs((float)$c['pre_return']) + abs($periodReturn) + abs($unusedReturnCredit)
+            + abs((float)$c['pre_invoice_correction']) + abs($periodInvoiceCorrection)
+            + abs($unusedTitipBefore) + abs($unusedTitipEnd) + abs($periodTitip)
+            + abs((float)$c['pre_titip']) + abs((float)$c['period_titip'])
+            + abs((float)$c['orphan_total']) <= 0.0001
+        && $bLebih < -0.0001
+        && $b1 >= 0.0 && $b2 >= 0.0 && $b3 >= 0.0 && $bBelumJatuhTempo >= 0.0
+    ) {
+        $settledBucketSql = "
+            SELECT hi.invoice_date,
+                   DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+                   ROUND(COALESCE((
+                       SELECT SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
+                                       ELSE COALESCE(di.subtotal, 0) END)
+                       FROM det_invoice di
+                       WHERE di.invoice_no = hi.invoice_no
+                   ), 0), 0) AS gross,
+                   COALESCE((
+                       SELECT SUM(CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                                       ELSE GREATEST(COALESCE(db.bayar_amount, 0), 0) END)
+                       FROM detail_bayar db
+                       JOIN head_bayar hb ON hb.bayar_no = db.bayar_no
+                       WHERE db.invoice_no = hi.invoice_no AND hb.customer_id = hi.customer_id
+                         AND hb.bayar_date >= ? AND hb.bayar_date < DATE_ADD(?, INTERVAL 1 DAY)
+                         AND UPPER(TRIM(COALESCE(db.payment_source, ''))) = 'INVOICE'
+                         AND COALESCE(TRIM(db.return_id), '') = ''
+                         AND COALESCE(db.opening_id, 0) = 0
+                         AND COALESCE(db.titip_amount, 0) = 0
+                         AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
+                   ), 0) AS paid,
+                   EXISTS (
+                       SELECT 1 FROM head_retur_invoice hri
+                       WHERE hri.invoice_no = hi.invoice_no AND hri.return_date <= ?
+                         AND LOWER(COALESCE(hri.status, 'Open')) <> 'cancelled'
+                   ) AS has_return
+            FROM head_invoice hi
+            WHERE hi.customer_id = ? AND hi.invoice_date >= ? AND hi.invoice_date <= ?
+              AND UPPER(COALESCE(hi.invoice_no, '')) NOT LIKE '%CP-MCP%'
+        ";
+        $settledBucketStmt = mysqli_prepare($conn, $settledBucketSql);
+        mysqli_stmt_bind_param(
+            $settledBucketStmt, 'sssssss',
+            $asOfDate, $postCutoffDate, $endDate, $endDate, $cid, $postCutoffDate, $endDate
+        );
+        mysqli_stmt_execute($settledBucketStmt);
+        $settledBucketResult = mysqli_stmt_get_result($settledBucketStmt);
+        $verifiedGrossBuckets = [0.0, 0.0, 0.0, 0.0, 0.0];
+        $verifiedGrossBefore = $verifiedGrossPeriod = 0.0;
+        $allDocumentsSettled = true;
+        while ($settledInvoice = mysqli_fetch_assoc($settledBucketResult)) {
+            $settledGross = (float)$settledInvoice['gross'];
+            if (
+                $settledGross < 0.0 || $settledInvoice['overdue_days'] === null
+                || (int)$settledInvoice['has_return'] !== 0
+                || abs($settledGross - (float)$settledInvoice['paid']) > 0.0001
+            ) {
+                $allDocumentsSettled = false;
+                break;
+            }
+            $daysLate = (int)$settledInvoice['overdue_days'];
+            $grossBucketIndex = $daysLate <= 0 ? 0 : (
+                $daysLate <= $bucket1Limit ? 1 : (
+                    $daysLate <= $bucket2Limit ? 2 : ($daysLate <= $bucket3Limit ? 3 : 4)
+                )
+            );
+            $verifiedGrossBuckets[$grossBucketIndex] += $settledGross;
+            if ((string)$settledInvoice['invoice_date'] < $startDate) {
+                $verifiedGrossBefore += $settledGross;
+            } else {
+                $verifiedGrossPeriod += $settledGross;
+            }
+        }
+        mysqli_stmt_close($settledBucketStmt);
+        if (
+            $allDocumentsSettled
+            && abs($verifiedGrossBefore - (float)$c['pre_invoice']) <= 0.0001
+            && abs($verifiedGrossPeriod - $periodInvoice) <= 0.0001
+            && $verifiedGrossBuckets[4] <= 0.0001
+            && abs($bBelumJatuhTempo - $verifiedGrossBuckets[0])
+                + abs($b1 - $verifiedGrossBuckets[1]) + abs($b2 - $verifiedGrossBuckets[2])
+                + abs($b3 - $verifiedGrossBuckets[3]) <= 0.0001
+            && abs($bLebih + array_sum($verifiedGrossBuckets)) <= 0.0001
+        ) {
+            $b1 = $b2 = $b3 = $bLebih = $bBelumJatuhTempo = 0.0;
+        }
+    }
+
+    /*
+     * Saldo awal lunas, invoice baru masih terbuka. Hilangkan sisa bucket
+     * lama hanya jika terverifikasi per invoice dan profil bucket saat ini
+     * tepat sama dengan invoice terbuka ditambah sisa lama yang sudah dibayar.
+     */
+    if (
+        !$isExactMigrationClosing && !isset($bucketReclassMap[$cid]) && !isset($adjustmentMap[$cid])
+        && $saldoAwal > 0.0001 && $periodInvoice > 0.0001
+        && abs($openingBalance) <= 0.0001
+        && abs($saldoAwal - $periodCash) + abs($penjualanNeto - $periodInvoice)
+            + abs($akhir - $periodInvoice) <= 0.0001
+        && abs((float)$c['pre_return']) + abs($periodReturn) + abs($unusedReturnCredit)
+            + abs((float)$c['pre_invoice_correction']) + abs($periodInvoiceCorrection)
+            + abs($unusedTitipBefore) + abs($unusedTitipEnd) + abs($periodTitip)
+            + abs((float)$c['pre_titip']) + abs((float)$c['period_titip'])
+            + abs((float)$c['orphan_total']) <= 0.0001
+        && abs($bLebih + $saldoAwal) <= 0.0001
+    ) {
+        $verifyOldSettlementSql = "
+            SELECT hi.invoice_date,
+                   DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+                   ROUND(COALESCE((
+                       SELECT SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
+                                       ELSE COALESCE(di.subtotal, 0) END)
+                       FROM det_invoice di
+                       WHERE di.invoice_no = hi.invoice_no
+                   ), 0), 0) AS gross,
+                   COALESCE(p.paid_before, 0) AS paid_before,
+                   COALESCE(p.paid_end, 0) AS paid_end,
+                   EXISTS (
+                       SELECT 1 FROM head_retur_invoice hri
+                       WHERE hri.invoice_no = hi.invoice_no AND hri.return_date <= ?
+                         AND LOWER(COALESCE(hri.status, 'Open')) <> 'cancelled'
+                   ) AS has_return
+            FROM head_invoice hi
+            LEFT JOIN (
+                SELECT db.invoice_no,
+                       SUM(CASE WHEN hb.bayar_date < ? THEN
+                           CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                                ELSE GREATEST(COALESCE(db.bayar_amount, 0), 0) END
+                           ELSE 0 END) AS paid_before,
+                       SUM(CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                                ELSE GREATEST(COALESCE(db.bayar_amount, 0), 0) END) AS paid_end
+                FROM detail_bayar db
+                JOIN head_bayar hb ON hb.bayar_no = db.bayar_no
+                WHERE hb.customer_id = ? AND hb.bayar_date >= ?
+                  AND hb.bayar_date < DATE_ADD(?, INTERVAL 1 DAY)
+                  AND UPPER(TRIM(COALESCE(db.payment_source, ''))) = 'INVOICE'
+                  AND COALESCE(TRIM(db.return_id), '') = ''
+                  AND COALESCE(db.opening_id, 0) = 0
+                  AND COALESCE(db.titip_amount, 0) = 0
+                  AND UPPER(COALESCE(db.shipping_no, '')) NOT LIKE '%CP-MCP%'
+                GROUP BY db.invoice_no
+            ) p ON p.invoice_no = hi.invoice_no
+            WHERE hi.customer_id = ? AND hi.invoice_date >= ? AND hi.invoice_date <= ?
+              AND UPPER(COALESCE(hi.invoice_no, '')) NOT LIKE '%CP-MCP%'
+        ";
+        $verifyOldSettlementStmt = mysqli_prepare($conn, $verifyOldSettlementSql);
+        mysqli_stmt_bind_param(
+            $verifyOldSettlementStmt, 'sssssssss',
+            $asOfDate, $endDate, $startDate, $cid, $postCutoffDate, $endDate,
+            $cid, $postCutoffDate, $endDate
+        );
+        mysqli_stmt_execute($verifyOldSettlementStmt);
+        $verifiedInvoices = mysqli_stmt_get_result($verifyOldSettlementStmt);
+        $settledOldBuckets = $openNewBuckets = array_fill(0, 5, 0.0);
+        $verifiedOldGross = $verifiedNewGross = 0.0;
+        $validOldSettlement = true;
+
+        while ($invoice = mysqli_fetch_assoc($verifiedInvoices)) {
+            $gross = (float)$invoice['gross'];
+            $paidBefore = (float)$invoice['paid_before'];
+            $paidEnd = (float)$invoice['paid_end'];
+            if ($gross < 0.0 || $invoice['overdue_days'] === null || (int)$invoice['has_return'] !== 0) {
+                $validOldSettlement = false;
+                break;
+            }
+            $daysLate = (int)$invoice['overdue_days'];
+            $idx = $daysLate <= 0 ? 0 : ($daysLate <= $bucket1Limit ? 1 : (
+                $daysLate <= $bucket2Limit ? 2 : ($daysLate <= $bucket3Limit ? 3 : 4)
+            ));
+
+            if ((string)$invoice['invoice_date'] < $startDate) {
+                if ($paidBefore > $gross + 0.0001 || abs($gross - $paidEnd) > 0.0001) {
+                    $validOldSettlement = false;
+                    break;
+                }
+                $verifiedOldGross += $gross;
+                $settledOldBuckets[$idx] += $gross - $paidBefore;
+            } else {
+                if (abs($paidEnd) > 0.0001) {
+                    $validOldSettlement = false;
+                    break;
+                }
+                $verifiedNewGross += $gross;
+                $openNewBuckets[$idx] += $gross;
+            }
+        }
+        mysqli_stmt_close($verifyOldSettlementStmt);
+
+        if (
+            $validOldSettlement
+            && abs($verifiedOldGross - (float)$c['pre_invoice']) <= 0.0001
+            && abs($verifiedNewGross - $periodInvoice) <= 0.0001
+            && abs(array_sum($settledOldBuckets) - $saldoAwal) <= 0.0001
+            && abs(array_sum($openNewBuckets) - $akhir) <= 0.0001
+            && abs($settledOldBuckets[4]) + abs($openNewBuckets[4]) <= 0.0001
+            && abs($bBelumJatuhTempo - $openNewBuckets[0] - $settledOldBuckets[0])
+                + abs($b1 - $openNewBuckets[1] - $settledOldBuckets[1])
+                + abs($b2 - $openNewBuckets[2] - $settledOldBuckets[2])
+                + abs($b3 - $openNewBuckets[3] - $settledOldBuckets[3]) <= 0.0001
+        ) {
+            [$bBelumJatuhTempo, $b1, $b2, $b3, $bLebih] = $openNewBuckets;
+        }
+    }
+
     /* Reklasifikasi akhir khusus penyajian bucket, sesudah semua rule Rev7.
      * Tidak ikut perhitungan $akhir / timeline / payment allocator.
      */
@@ -4018,11 +4611,26 @@ foreach ($masterCustomers as $cid => $m) {
 
     $selisih = $akhir - $bucketTotal;
 
-    $activityTotal = 0.0;
-    foreach ($amounts as $v) {
-        $activityTotal += abs((float)$v);
+    /*
+     * Customer aktif di master belum tentu perlu tampil di periode ini.
+     * Pertahankan transaksi bulan berjalan meski mutasinya saling menutup.
+     * Tanpa transaksi bulan berjalan, tampil hanya jika ada nilai laporan
+     * yang masih bermakna dalam presisi dua desimal (abaikan noise float).
+     * Field bantu internal tidak menjadi alasan menampilkan baris.
+     */
+    $hasReportAmount = false;
+    foreach ([
+        'saldo_awal', 'penjualan', 'bayar', 'titip_used', 'akhir',
+        'b_1_30', 'b_31_60', 'b_61_90', 'b_lebih', 'belum_jatuh_tempo'
+    ] as $reportKey) {
+        if (abs((float)$amounts[$reportKey]) >= 0.005) {
+            $hasReportAmount = true;
+            break;
+        }
     }
-    if ($activityTotal < 0.0001) continue;
+    if (!$hasReportAmount && empty($hasPeriodActivity[$cid])) {
+        continue;
+    }
 
     $customers[$cid] = [
         'customer_id' => $cid,
