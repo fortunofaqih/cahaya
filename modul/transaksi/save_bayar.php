@@ -1021,6 +1021,8 @@ $customerIdPosted =
         )
     );
 
+$postedReturnAllocations = $_POST['return_allocations'] ?? [];
+if (!is_array($postedReturnAllocations)) { $postedReturnAllocations = []; }
 $postedReturns = $_POST['returns'] ?? [];
 if (!is_array($postedReturns)) { $postedReturns = []; }
 
@@ -1175,6 +1177,7 @@ foreach (
         $selectedPosted[$key] = [
             'source'=>'CORRECTION',
             'correction_id'=>$correctionId,
+            'form_index'=>(string)$index,
             'pay_now'=>roundPaymentMoney(parseNumber($item['pay_now'] ?? 0))
         ];
         continue;
@@ -1214,6 +1217,7 @@ foreach (
 
         $selectedPosted[$key] = [
             'source' => 'OPENING',
+            'form_index' => (string)$index,
             'opening_id' => $openingId,
             'opening_effect_piutang' => $openingEffectPiutang,
             'invoice_no' => '',
@@ -1297,6 +1301,7 @@ foreach (
 
     $selectedPosted[$key] = [
         'source' => 'INVOICE',
+        'form_index' => (string)$index,
         'opening_id' => 0,
         'invoice_no' => $invoiceNo,
         'shipping_no' => $shippingNo,
@@ -1380,7 +1385,7 @@ try {
             $requestedPaymentTotal += $payNow;
             $absoluteRequestedPaymentTotal += abs($payNow);
             $validItems[] = [
-                'source'=>'CORRECTION', 'correction_id'=>(int)$correction['correction_id'],
+                'form_index'=>(string)$posted['form_index'], 'source'=>'CORRECTION', 'correction_id'=>(int)$correction['correction_id'],
                 'correction_no'=>(string)$correction['correction_no'],
                 'opening_id'=>null, 'opening_sign'=>-1, 'invoice_no'=>'',
                 'invoice_date'=>(string)$correction['correction_date'],
@@ -1453,6 +1458,7 @@ try {
 
             $validItems[] = [
                 'source' => 'OPENING',
+                'form_index' => (string)$posted['form_index'],
                 'opening_id' => (int)$opening['opening_id'],
                 'opening_effect_piutang' => (int)($posted['opening_effect_piutang'] ?? 0),
                 'opening_sign' => (int)($opening['opening_sign'] ?? 1),
@@ -1529,6 +1535,7 @@ try {
 
         $validItems[] = [
             'source' => 'INVOICE',
+            'form_index' => (string)$posted['form_index'],
             'opening_id' => null,
             'opening_sign' => 1,
             'invoice_no' =>
@@ -1629,6 +1636,65 @@ try {
         $selectedReturnAmount += (float)$validated['use_amount'];
     }
 
+    /* ALOKASI RETUR MANUAL - tidak mengubah skema transaksi legacy pada detail_bayar.
+       Untuk transaksi baru dengan retur + invoice, Finance wajib memilih alokasi per invoice.
+       Hubungan per retur dan invoice tersimpan terpisah pada bayar_return_allocation. */
+    $returnAllocationByItem = [];
+    $returnAllocationRecords = [];
+    $targetItemsByFormIndex = [];
+    foreach ($validItems as $vItem) {
+        $vSource = (string)($vItem['source'] ?? 'INVOICE');
+        $isPositive = $vSource === 'INVOICE' || ($vSource === 'OPENING' && (int)($vItem['opening_sign'] ?? 1) > 0);
+        if ($isPositive && (float)($vItem['pay_now'] ?? 0) > 0.01) {
+            $targetItemsByFormIndex[(string)$vItem['form_index']] = $vItem;
+        }
+    }
+    if ($validatedReturns && $targetItemsByFormIndex) {
+        $allocatedByReturn = [];
+        foreach ($postedReturnAllocations as $formReturnIndex => $allocRows) {
+            if (!is_array($allocRows)) throw new Exception('Format alokasi retur tidak valid.');
+            if (!array_key_exists($formReturnIndex, $postedReturns)) throw new Exception('Nomor retur alokasi tidak ditemukan.');
+            $retPosted = $postedReturns[$formReturnIndex];
+            $retId = trim((string)($retPosted['return_id'] ?? ''));
+            if (!isset($validatedReturns[$retId])) throw new Exception('Retur alokasi belum dipilih.');
+            foreach ($allocRows as $formTargetIndex => $rawAmount) {
+                $amount = roundPaymentMoney(parseNumber($rawAmount));
+                if ($amount < 0) throw new Exception('Alokasi retur tidak boleh negatif.');
+                if ($amount <= 0.01) continue;
+                $targetIndex = (string)$formTargetIndex;
+                if (!isset($targetItemsByFormIndex[$targetIndex])) throw new Exception('Invoice tujuan retur tidak dipilih atau tidak valid.');
+                $target = $targetItemsByFormIndex[$targetIndex];
+                $allocatedByReturn[$retId] = ($allocatedByReturn[$retId] ?? 0) + $amount;
+                $returnAllocationByItem[$targetIndex] = ($returnAllocationByItem[$targetIndex] ?? 0) + $amount;
+                $returnAllocationRecords[] = [
+                    'return_id' => $retId,
+                    'target_source' => (string)$target['source'],
+                    'invoice_no' => (string)($target['invoice_no'] ?? ''),
+                    'shipping_no' => (string)($target['shipping_no'] ?? ''),
+                    'opening_id' => ($target['source'] === 'OPENING' ? (int)$target['opening_id'] : null),
+                    'amount' => $amount
+                ];
+            }
+        }
+        foreach ($validatedReturns as $retId => $ret) {
+            if (abs(($allocatedByReturn[$retId] ?? 0) - (float)$ret['use_amount']) > 0.01) {
+                throw new Exception('Total alokasi Retur '.$retId.' harus sama dengan Dipakai Sekarang.');
+            }
+        }
+        foreach ($targetItemsByFormIndex as $idx => $item) {
+            if (($returnAllocationByItem[$idx] ?? 0) > (float)$item['pay_now'] + 0.01) {
+                throw new Exception('Alokasi retur melebihi Bayar Sekarang pada Invoice/Saldo Awal tujuan.');
+            }
+        }
+    } elseif ($validatedReturns && $selectedPosted) {
+        /* Retur bersama kredit negatif tanpa piutang positif adalah transaksi
+           existing yang ambigu. Jangan ubah cara settlement-nya secara diam-diam. */
+        if (!$targetItemsByFormIndex) {
+            throw new Exception('Retur bersama transaksi lain memerlukan Invoice/Saldo Awal (+) tujuan dengan Bayar Sekarang > 0.');
+        }
+    }
+    /* Kelebihan retur yang tidak memiliki invoice tujuan tidak boleh dikonsumsi.
+       Retur-only tetap menggunakan jalur existing, tidak dipaksakan alokasi. */
     $selectedTotal = roundPaymentMoney($selectedTotal);
     $requestedPaymentTotal = roundPaymentMoney($requestedPaymentTotal);
     $absoluteRequestedPaymentTotal = roundPaymentMoney($absoluteRequestedPaymentTotal);
@@ -1675,6 +1741,9 @@ try {
      * Retur terlebih dahulu menjadi komponen penyelesaian.
      * Sisanya wajib sama dengan Cash/Transfer + Titip.
      */
+    if ($targetItemsByFormIndex && $selectedReturnAmount > max($requestedPaymentTotal, 0) + 0.01) {
+        throw new Exception('Total retur yang dipakai melebihi pelunasan net setelah kredit Saldo Awal/Koreksi. Kurangi Dipakai Sekarang.');
+    }
     $returnAppliedToPayment = min(
         $selectedReturnAmount,
         max($requestedPaymentTotal, 0)
@@ -2051,7 +2120,11 @@ try {
              * Cash/Titip dan dicatat pada detail RETURN terpisah dengan nilai minus.
              */
             $detailAmount = roundPaymentMoney($requestedDetailSettlement);
-            $detailReturnApplied = min($remainingReturnCreditForCash, $detailAmount);
+            if ($validatedReturns && $targetItemsByFormIndex) {
+                $detailReturnApplied = roundPaymentMoney((float)($returnAllocationByItem[(string)$item['form_index']] ?? 0));
+            } else {
+                $detailReturnApplied = min($remainingReturnCreditForCash, $detailAmount);
+            }
             $remainingReturnCreditForCash -= $detailReturnApplied;
             if (abs($remainingReturnCreditForCash) < 0.0001) $remainingReturnCreditForCash = 0;
 
@@ -2229,6 +2302,7 @@ try {
      * total alokasi harus habis.
      */
     if (
+        abs($remainingReturnCreditForCash) > 0.01 ||
         abs($remainingCash) > 0.01 ||
         abs($remainingTitip) > 0.01 ||
         abs($remainingOpeningCreditForPayment) > 0.01
@@ -2267,6 +2341,26 @@ try {
     | walaupun detail bayar terdiri dari banyak invoice.
     |--------------------------------------------------------------------------
     */
+    /* Persistensi alokasi eksplisit untuk Aging versi berikutnya.
+       Tabel harus dibuat lebih dahulu melalui SQL migrasi terlampir.
+       Jangan menambah return_id pada detail INVOICE karena akan memicu
+       pengurangan nominal retur legacy untuk kedua kalinya. */
+    if ($returnAllocationRecords) {
+        $stmtAlloc = mysqli_prepare($conn, "INSERT INTO bayar_return_allocation
+            (bayar_no, return_id, target_source, invoice_no, shipping_no, opening_id, allocated_amount, created_at)
+            VALUES (?,?,?,?,?,?,?,NOW())");
+        foreach ($returnAllocationRecords as $alloc) {
+            $aSource = $alloc['target_source'];
+            $aInvoice = $alloc['invoice_no'];
+            $aShipping = $alloc['shipping_no'];
+            $aOpening = $alloc['opening_id'];
+            $aAmount = $alloc['amount'];
+            mysqli_stmt_bind_param($stmtAlloc, 'sssssid', $bayarNo, $alloc['return_id'], $aSource, $aInvoice, $aShipping, $aOpening, $aAmount);
+            mysqli_stmt_execute($stmtAlloc);
+        }
+        mysqli_stmt_close($stmtAlloc);
+    }
+
     applyTitipUsage(
         $conn,
         $customerId,

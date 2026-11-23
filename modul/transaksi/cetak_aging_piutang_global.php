@@ -1,5 +1,12 @@
 <?php
 /*
+ * INTEGRASI ALLOKASI RETUR BARU (NOV 2026+)
+ * Tabel bayar_return_allocation adalah pemetaan, BUKAN mutasi tambahan.
+ * Data tanpa pemetaan memakai perhitungan lama secara utuh.
+ * Snapshot/baseline Agustus-Oktober tidak diubah.
+ */
+
+/*
  * REV7 TAHAP 1
  * Fokus revisi:
  * 1. Payment September+ terhadap invoice <= baseline mengikuti bucket invoice
@@ -369,6 +376,28 @@ if ($tahun < 2020 || $tahun > ((int)date('Y') + 1)) {
 $startDate = sprintf('%04d-%02d-01', $tahun, $bulan);
 $endDate = date('Y-m-t', strtotime($startDate));
 $asOfDate = $endDate;
+
+/* Aktif hanya bila tabel baru sudah tersedia; SQL lama tetap berjalan tanpa tabel. */
+$agingHasReturnAllocation = tableExists($conn, 'bayar_return_allocation');
+$agingSafeEndDate = mysqli_real_escape_string($conn, $endDate ?? date('Y-m-d'));
+/* Ekspresi ini digunakan HANYA untuk rekonsiliasi outstanding per invoice,
+ * tidak untuk kolom BAYAR / Formula 1 yang sudah cocok dengan Finance. */
+$agingAllocInvoiceExists = $agingHasReturnAllocation ? "EXISTS (
+    SELECT 1 FROM bayar_return_allocation bra_check
+    WHERE bra_check.bayar_no = db.bayar_no
+      AND bra_check.target_source = 'INVOICE'
+      AND bra_check.invoice_no = db.invoice_no
+      AND COALESCE(TRIM(bra_check.shipping_no),'') = COALESCE(TRIM(db.shipping_no),'')
+)" : '0=1';
+/* Retur yang sudah dialokasikan eksplisit ke invoice tujuan tidak boleh
+ * sekaligus mengurangi invoice sumber retur pada laporan periode yang sama. */
+$agingExcludeSourceReturn = $agingHasReturnAllocation ? "AND NOT EXISTS (
+    SELECT 1 FROM bayar_return_allocation bra_source
+    JOIN head_bayar hb_source ON hb_source.bayar_no = bra_source.bayar_no
+    WHERE bra_source.return_id = hri.return_id
+      AND hb_source.bayar_date <= '{$agingSafeEndDate}'
+)" : '';
+
 
 $title = 'Laporan Aging Periode Bulan ' . getMonthName($bulan) . ' Tahun ' . $tahun . ' CAHAYA';
 $subtitle = getTitleFilter($filterBy, $filterValue);
@@ -836,7 +865,8 @@ if (!empty($invoiceSourceRows)) {
                          AND COALESCE(TRIM(db.return_id), '') <> '') THEN 0
                    ELSE
                        CASE WHEN hb.bayar_date <= CAST(? AS DATE)
-                            THEN CASE WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
+                            THEN CASE WHEN {$agingAllocInvoiceExists} THEN GREATEST(COALESCE(db.bayar_amount,0) - COALESCE(db.titip_amount,0), 0)
+                                       WHEN COALESCE(db.cash_amount, 0) > 0 THEN db.cash_amount
                                       ELSE GREATEST(COALESCE(db.bayar_amount, 0)
                                            - COALESCE(db.titip_amount, 0), 0) END
                             ELSE 0 END
@@ -878,7 +908,8 @@ if (!empty($invoiceSourceRows)) {
           AND COALESCE(hri.invoice_no, '') <> ''
           AND UPPER(COALESCE(hri.invoice_no, '')) NOT LIKE '%CP-MCP%'
           AND UPPER(COALESCE(hri.shipping_no, '')) NOT LIKE '%CP-MCP%'
-        GROUP BY hi.customer_id, hi.invoice_no
+           {$agingExcludeSourceReturn}
+         GROUP BY hi.customer_id, hi.invoice_no
     ";
     $stmtInvoiceReturnRows = mysqli_prepare($conn, $sqlInvoiceReturnRows);
     mysqli_stmt_bind_param($stmtInvoiceReturnRows, 'sss', $endDate, $postCutoffDate, $endDate);
@@ -979,7 +1010,8 @@ $sqlVerifiedCurrentNotDue = "
                          AND COALESCE(TRIM(db.return_id),'') <> '')
                      THEN 0
                    WHEN hb.bayar_date <= ?
-                     THEN (CASE WHEN COALESCE(db.cash_amount,0) > 0
+                     THEN (CASE WHEN {$agingAllocInvoiceExists} THEN GREATEST(COALESCE(db.bayar_amount,0)-COALESCE(db.titip_amount,0),0)
+                          WHEN COALESCE(db.cash_amount,0) > 0
                             THEN COALESCE(db.cash_amount,0)
                             ELSE GREATEST(COALESCE(db.bayar_amount,0)-COALESCE(db.titip_amount,0),0)
                            END) + COALESCE(db.titip_amount,0)
@@ -1066,6 +1098,8 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
                             CASE
                                 WHEN hb.bayar_date <= ? THEN
                                     CASE
+                                        WHEN {$agingAllocInvoiceExists}
+                                            THEN GREATEST(COALESCE(db.bayar_amount,0)-COALESCE(db.titip_amount,0),0)
                                         WHEN COALESCE(db.cash_amount, 0) > 0
                                             THEN COALESCE(db.cash_amount, 0)
                                         ELSE GREATEST(
@@ -1113,6 +1147,7 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
               AND COALESCE(hri.invoice_no, '') <> ''
               AND UPPER(COALESCE(hri.invoice_no, '')) NOT LIKE '%CP-MCP%'
               AND UPPER(COALESCE(hri.shipping_no, '')) NOT LIKE '%CP-MCP%'
+              {$agingExcludeSourceReturn}
             GROUP BY hri.invoice_no
         ),
         post_invoice_recovery AS (

@@ -844,6 +844,7 @@ uasort($paymentCustomers, function ($a, $b) {
 .return-select{min-width:210px}
 .return-use-table{width:100%;border-collapse:collapse;font-size:10px}.return-use-table th,.return-use-table td{border:1px solid #d3d3d3;padding:5px}.return-use-table th{background:#e9ecef;color:#2b4c7e}.return-use-input{width:120px!important;text-align:right}.return-use-row.selected-row td{background:#fff3cd}
 .summary-count{font-weight:800;color:#0d6efd}
+.return-allocation-table{width:100%;border-collapse:collapse;font-size:10px}.return-allocation-table th,.return-allocation-table td{border:1px solid #d3d3d3;padding:6px}.return-allocation-table th{background:#e9ecef;color:#2b4c7e}.allocation-input{width:120px!important;text-align:right;font-weight:700}.allocation-note{font-size:11px;color:#665200;margin-top:7px}
 @media(max-width:1100px){.form-grid-4{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:900px){.form-grid-2,.form-grid-3,.form-grid-4{grid-template-columns:1fr}}
 </style>
@@ -1155,6 +1156,17 @@ uasort($paymentCustomers, function ($a, $b) {
         </div>
     </div>
 
+    <div class="form-section" id="returnAllocationSection" style="display:none;">
+        <div class="form-section-title">Alokasi Retur ke Invoice / Saldo Awal (+) (Sesuai Sales / Customer)</div>
+        <div class="form-section-body">
+            <p class="allocation-note">Wajib tentukan nominal retur untuk masing-masing invoice. Total alokasi tiap retur harus sama dengan <strong>Dipakai Sekarang</strong>; alokasi pada invoice tidak boleh melebihi <strong>Bayar Sekarang</strong>. Kolom ini hanya muncul apabila ada retur dan piutang positif yang dipilih.</p>
+            <div class="invoice-table-wrap" style="max-height:300px;">
+                <table class="return-allocation-table"><thead><tr><th>No. Retur</th><th>Invoice / Shipping Tujuan</th><th>Bayar Sekarang</th><th>Alokasi Retur</th></tr></thead><tbody id="returnAllocationRows"></tbody></table>
+            </div>
+            <div id="returnAllocationWarning" class="warning-box warning-info"></div>
+        </div>
+    </div>
+
     <div class="form-section">
         <div class="form-section-title">4. Perhitungan Pembayaran</div>
         <div class="form-section-body">
@@ -1409,7 +1421,75 @@ function capPayNowAfterReturn() {
     return;
 }
 
+function rebuildReturnAllocations() {
+    const oldValues = {};
+    $('.js-return-allocation').each(function () { oldValues[$(this).attr('name')] = $(this).val(); });
+    const targets = [];
+    $('.invoice-row:visible').each(function () {
+        const row = $(this);
+        if (!row.find('.js-select-invoice').is(':checked')) return;
+        const source = String(row.find('input[name$="[source]"]').val() || 'INVOICE').toUpperCase();
+        const sign = source === 'OPENING' ? parseInt(row.find('input[name$="[opening_sign]"]').val() || '1', 10) : 1;
+        if (source !== 'INVOICE' && !(source === 'OPENING' && sign > 0)) return;
+        const pay = parseNumber(row.find('.js-pay-now').val());
+        const id = row.find('.js-select-invoice').attr('name').match(/^items\[(\d+)\]/);
+        if (!id || pay <= 0) return;
+        const title = source === 'OPENING' ? 'Saldo Awal (+) #' + row.data('opening-id') : (String(row.data('invoice-no')) + ' / ' + String(row.data('shipping-no')));
+        targets.push({index:id[1], title, pay});
+    });
+    const returns = [];
+    $('.return-use-row:visible').each(function () {
+        const row = $(this);
+        if (!row.find('.js-select-return').is(':checked')) return;
+        const match = row.find('.js-select-return').attr('name').match(/^returns\[(\d+)\]/);
+        if (match) returns.push({index:match[1], title:row.data('return-id'), use:parseNumber(row.find('.js-return-use').val())});
+    });
+    const enabled = returns.length > 0 && targets.length > 0;
+    $('#returnAllocationSection').toggle(enabled);
+    const tbody = $('#returnAllocationRows').empty();
+    if (!enabled) return;
+    returns.forEach(ret => targets.forEach(target => {
+        const name = 'return_allocations[' + ret.index + '][' + target.index + ']';
+        const value = Object.prototype.hasOwnProperty.call(oldValues, name) ? oldValues[name] : '0,00';
+        const tr = $('<tr>');
+        $('<td>').text(String(ret.title)).appendTo(tr);
+        $('<td>').text(target.title).appendTo(tr);
+        $('<td class="money">').text('Rp ' + formatRupiah(target.pay)).appendTo(tr);
+        $('<td>').append($('<input>', {type:'text', class:'allocation-input js-return-allocation', name, value, autocomplete:'off'})).appendTo(tr);
+        tbody.append(tr);
+    }));
+}
+function validateReturnAllocations() {
+    const amountByReturn = {};
+    const amountByItem = {};
+    $('.js-return-allocation').each(function () {
+        const match = this.name.match(/^return_allocations\[(\d+)\]\[(\d+)\]$/);
+        if (!match) return;
+        const val = parseNumber($(this).val());
+        amountByReturn[match[1]] = (amountByReturn[match[1]] || 0) + val;
+        amountByItem[match[2]] = (amountByItem[match[2]] || 0) + val;
+    });
+    let error = '';
+    if ($('#returnAllocationSection').is(':visible')) {
+        $('.return-use-row:visible').each(function () {
+            if (!$(this).find('.js-select-return').is(':checked')) return;
+            const idx = $(this).find('.js-select-return').attr('name').match(/^returns\[(\d+)\]/)[1];
+            const wanted = parseNumber($(this).find('.js-return-use').val());
+            if (Math.abs((amountByReturn[idx] || 0) - wanted) > 0.01) error = 'Jumlah alokasi per Retur harus sama dengan nominal Dipakai Sekarang.';
+        });
+        $('.invoice-row:visible').each(function () {
+            if (!$(this).find('.js-select-invoice').is(':checked')) return;
+            const idx = $(this).find('.js-select-invoice').attr('name').match(/^items\[(\d+)\]/)[1];
+            if ((amountByItem[idx] || 0) > parseNumber($(this).find('.js-pay-now').val()) + 0.01) error = 'Alokasi retur pada satu invoice melebihi Bayar Sekarang.';
+        });
+    }
+    const warn = $('#returnAllocationWarning');
+    if (error) warn.text(error).removeClass('warning-ok').addClass('warning-info').show();
+    else warn.hide();
+    return error;
+}
 function refreshPaymentCalculation(resetCash = true) {
+    rebuildReturnAllocations();
     const selected = getSelectedTotal();
     const direction = getSelectedOpeningDirection();
 
@@ -1472,6 +1552,7 @@ function refreshPaymentCalculation(resetCash = true) {
     }
 
     checkNominal();
+    validateReturnAllocations();
 }
 
 function checkNominal() {
@@ -1850,6 +1931,8 @@ $(document).ready(function () {
         }
     });
 
+    $(document).on('input keyup blur', '.js-return-allocation', function () { validateReturnAllocations(); });
+
     $('#formBayar').on('submit', function (e) {
         const selected = getSelectedTotal();
         const saldoTitip = parseFloat($('#saldo_titip').val()) || 0;
@@ -1874,6 +1957,8 @@ $(document).ready(function () {
         const selectedReturnId = String($('#return_id').val() || '').trim();
         const direction = getSelectedOpeningDirection();
 
+        const allocationError = validateReturnAllocations();
+        if (allocationError) { alert(allocationError); e.preventDefault(); return false; }
         if (selectedReturn.invalid) {
             alert('Nominal Retur yang dipakai harus lebih dari Rp 0,00 dan tidak boleh melebihi Sisa Retur.');
             e.preventDefault(); return false;

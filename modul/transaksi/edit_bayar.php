@@ -366,6 +366,29 @@ $currentReturnId = implode(',', array_unique(array_merge(
 
 
 
+/* Alokasi retur baru disimpan terpisah; transaksi legacy tidak diubah.
+ * Kolom diambil dari satu tabel sehingga tidak ada JOIN lintas collation. */
+$existingReturnAllocations = [];
+$hasAllocationTable = false;
+$checkAllocationTable = mysqli_query($conn, "SHOW TABLES LIKE 'bayar_return_allocation'");
+$hasAllocationTable = $checkAllocationTable && mysqli_num_rows($checkAllocationTable) > 0;
+if ($hasAllocationTable) {
+    $stmtAllocation = mysqli_prepare($conn, "SELECT return_id, target_source, invoice_no, shipping_no, opening_id, allocated_amount
+        FROM bayar_return_allocation WHERE bayar_no = ?");
+    mysqli_stmt_bind_param($stmtAllocation, 's', $bayarNo);
+    mysqli_stmt_execute($stmtAllocation);
+    $allocationResult = mysqli_stmt_get_result($stmtAllocation);
+    while ($ar = mysqli_fetch_assoc($allocationResult)) {
+        $arSource = strtoupper((string)$ar['target_source']);
+        $arKey = $arSource === 'OPENING' ? 'OPENING|' . (int)$ar['opening_id']
+            : 'INVOICE|' . trim((string)$ar['invoice_no']) . '|' . trim((string)$ar['shipping_no']);
+        $rid = trim((string)$ar['return_id']);
+        $existingReturnAllocations[$rid][$arKey] = ($existingReturnAllocations[$rid][$arKey] ?? 0)
+            + (float)$ar['allocated_amount'];
+    }
+    mysqli_stmt_close($stmtAllocation);
+}
+
 $bayarNoEsc = mysqli_real_escape_string($conn, $bayarNo);
 
 
@@ -1291,6 +1314,7 @@ $saldoTitipAvailable =
 
 .money{text-align:right}.pay-now-input{width:125px!important;text-align:right;font-weight:700;border:1px solid #8fb6e8!important;background:#fffdf2!important}.pay-now-input:disabled{background:#f1f3f5!important;color:#999}.text-center{text-align:center}.row-checkbox{width:16px;height:16px}
 
+.return-allocation-table{width:100%;border-collapse:collapse;font-size:10px}.return-allocation-table th,.return-allocation-table td{border:1px solid #d3d3d3;padding:6px}.return-allocation-table th{background:#e9ecef;color:#2b4c7e}.allocation-input{width:120px!important;text-align:right;font-weight:700}.allocation-note{font-size:11px;color:#665200;margin-top:7px}
 .return-select{min-width:210px}
 
 .return-use-table{width:100%;border-collapse:collapse;font-size:10px}.return-use-table th,.return-use-table td{border:1px solid #d3d3d3;padding:5px}.return-use-table th{background:#e9ecef;color:#2b4c7e}.return-use-input{width:120px!important;text-align:right}.return-use-row.selected-row td{background:#fff3cd}
@@ -1504,8 +1528,9 @@ $saldoTitipAvailable =
                     ?>
 
                     <tr class="invoice-row <?= $checked ? 'selected-row' : '' ?>"
-
-                        data-sisa="<?= h($row['sisa_before_current']) ?>">
+                         data-invoice-no="<?= h($row['invoice_no']) ?>"
+                         data-shipping-no="<?= h($row['shipping_no']) ?>"
+                         data-sisa="<?= h($row['sisa_before_current']) ?>">
 
                         <td class="text-center">
 
@@ -1597,7 +1622,8 @@ $saldoTitipAvailable =
 
                         data-sisa="<?= h($opening['sisa_before_current']) ?>"
 
-                        data-opening-sign="<?= ((float)$opening['opening_balance'] < 0) ? '-1' : '1' ?>">
+                        data-opening-sign="<?= ((float)$opening['opening_balance'] < 0) ? '-1' : '1' ?>"
+                         data-opening-id="<?= (int)$opening['opening_id'] ?>">
 
                         <td class="text-center">
 
@@ -1835,8 +1861,19 @@ $saldoTitipAvailable =
 
 
 
-<div class="form-section">
+<div class="form-section" id="returnAllocationSection" style="display:none;">
+    <div class="form-section-title">Alokasi Retur ke Invoice / Saldo Awal (+) (Sesuai Sales / Customer)</div>
+    <div class="form-section-body">
+        <p class="allocation-note">Tentukan invoice tujuan retur. Total alokasi per retur harus sama dengan Dipakai Sekarang. Untuk transaksi lama yang hanya memiliki RETURN standalone, tabel tidak muncul dan histori tidak diubah.</p>
+        <div class="invoice-table-wrap"><table class="return-allocation-table">
+            <thead><tr><th>No. Retur</th><th>Invoice / Shipping Tujuan</th><th>Bayar Sekarang</th><th>Alokasi Retur</th></tr></thead>
+            <tbody id="returnAllocationRows"></tbody>
+        </table></div>
+        <div id="returnAllocationWarning" class="warning-box warning-info" style="display:none;"></div>
+    </div>
+</div>
 
+<div class="form-section">
     <div class="form-section-title">4. Perhitungan Pembayaran</div>
 
     <div class="form-section-body">
@@ -2090,6 +2127,86 @@ function formatSignedRupiah(value) {
 }
 
 
+
+/* Nilai alokasi tersimpan pada pembayaran ini (tidak mengubah transaksi lama). */
+const savedReturnAllocations = <?= json_encode($existingReturnAllocations, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
+let initialAllocationsPending = true;
+function rebuildReturnAllocations() {
+    const oldValues = {};
+    $('.js-return-allocation').each(function () { oldValues[this.name] = $(this).val(); });
+    const targets = [];
+    $('.invoice-row').each(function () {
+        const row = $(this);
+        if (!row.find('.js-select-invoice').is(':checked')) return;
+        const source = String(row.find('input[name$="[source]"]').val() || 'INVOICE').toUpperCase();
+        const sign = source === 'OPENING' ? parseInt(row.find('input[name$="[opening_sign]"]').val() || '1', 10) : 1;
+        if (source !== 'INVOICE' && !(source === 'OPENING' && sign > 0)) return;
+        const idxMatch = (row.find('.js-select-invoice').attr('name') || '').match(/^items\[(\d+)\]/);
+        const pay = parseNumber(row.find('.js-pay-now').val());
+        if (!idxMatch || pay <= 0) return;
+        const key = source === 'OPENING' ? 'OPENING|' + String(row.data('opening-id'))
+            : 'INVOICE|' + String(row.data('invoice-no')) + '|' + String(row.data('shipping-no'));
+        const title = source === 'OPENING' ? 'Saldo Awal (+) #' + row.data('opening-id')
+            : String(row.data('invoice-no')) + ' / ' + String(row.data('shipping-no'));
+        targets.push({index: idxMatch[1], key, title, pay});
+    });
+    const returns = [];
+    $('.return-use-row').each(function () {
+        const row = $(this);
+        if (!row.find('.js-select-return').is(':checked')) return;
+        const match = (row.find('.js-select-return').attr('name') || '').match(/^returns\[(\d+)\]/);
+        if (match) returns.push({index:match[1], id:String(row.data('return-id')), use:parseNumber(row.find('.js-return-use').val())});
+    });
+    const visible = targets.length > 0 && returns.length > 0;
+    $('#returnAllocationSection').toggle(visible);
+    const tbody = $('#returnAllocationRows').empty();
+    if (!visible) return;
+    returns.forEach(ret => targets.forEach(target => {
+        const name = 'return_allocations[' + ret.index + '][' + target.index + ']';
+        let value = '0,00';
+        if (Object.prototype.hasOwnProperty.call(oldValues, name)) value = oldValues[name];
+        else if (initialAllocationsPending && savedReturnAllocations[ret.id] && savedReturnAllocations[ret.id][target.key] !== undefined)
+            value = formatRupiah(savedReturnAllocations[ret.id][target.key]);
+        const tr = $('<tr>');
+        $('<td>').text(ret.id).appendTo(tr);
+        $('<td>').text(target.title).appendTo(tr);
+        $('<td class="money">').text('Rp ' + formatRupiah(target.pay)).appendTo(tr);
+        $('<td>').append($('<input>', {type:'text', class:'allocation-input js-return-allocation', name, value, autocomplete:'off'})).appendTo(tr);
+        tbody.append(tr);
+    }));
+    initialAllocationsPending = false;
+}
+function validateReturnAllocations() {
+    const amountByReturn = {}, amountByItem = {};
+    let error = '';
+    $('.js-return-allocation').each(function () {
+        const match = this.name.match(/^return_allocations\[(\d+)\]\[(\d+)\]$/);
+        if (!match) return;
+        const val = parseNumber($(this).val());
+        if (val < 0) error = 'Alokasi retur tidak boleh negatif.';
+        amountByReturn[match[1]] = (amountByReturn[match[1]] || 0) + val;
+        amountByItem[match[2]] = (amountByItem[match[2]] || 0) + val;
+    });
+    if ($('#returnAllocationSection').is(':visible')) {
+        $('.return-use-row').each(function () {
+            if (!$(this).find('.js-select-return').is(':checked')) return;
+            const idx = ($(this).find('.js-select-return').attr('name') || '').match(/^returns\[(\d+)\]/);
+            if (!idx) return;
+            const wanted = parseNumber($(this).find('.js-return-use').val());
+            if (Math.abs((amountByReturn[idx[1]] || 0) - wanted) > 0.01) error = 'Jumlah alokasi per Retur harus sama dengan nominal Dipakai Sekarang.';
+        });
+        $('.invoice-row').each(function () {
+            if (!$(this).find('.js-select-invoice').is(':checked')) return;
+            const idx = ($(this).find('.js-select-invoice').attr('name') || '').match(/^items\[(\d+)\]/);
+            if (idx && (amountByItem[idx[1]] || 0) > parseNumber($(this).find('.js-pay-now').val()) + 0.01)
+                error = 'Alokasi retur pada satu invoice melebihi Bayar Sekarang.';
+        });
+    }
+    const warn = $('#returnAllocationWarning');
+    if (error) warn.text(error).removeClass('warning-ok').addClass('warning-info').show();
+    else warn.hide();
+    return error;
+}
 
 function syncSelectedReturns() {
 
@@ -2443,6 +2560,8 @@ function syncCashFromPayNow() {
 
 
 function checkNominal() {
+    rebuildReturnAllocations();
+    validateReturnAllocations();
 
     const selected = selectedSummary();
 
@@ -2867,6 +2986,7 @@ $(document).ready(function () {
 
 
 
+    $(document).on('input keyup blur', '.js-return-allocation', validateReturnAllocations);
     $('#nominal_bayar,#nominal_titip').on('input keyup blur', checkNominal);
 
 
@@ -2914,6 +3034,9 @@ $(document).ready(function () {
         const total = cash + titip;
 
         const selectedReturn = syncSelectedReturns();
+        rebuildReturnAllocations();
+        const allocationError = validateReturnAllocations();
+        if (allocationError) { alert(allocationError); e.preventDefault(); return false; }
 
         const selectedReturnId = String($('#return_id').val() || '').trim();
 

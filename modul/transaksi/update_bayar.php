@@ -643,7 +643,7 @@ function validateReturnByCustomer(
     string $currentBayarNo,
     float $requestedUse
 ): array {
-    $requestedUse=round($requestedUse,2);
+    $requestedUse=round($requestedUse,0,PHP_ROUND_HALF_UP);
     if($returnId===''||$requestedUse<=0.0001) throw new Exception('No. Retur / nominal pemakaian Retur tidak valid.');
 
     $stmt=mysqli_prepare($conn,"SELECT return_id,return_date,return_amount,grand_total,invoice_no,shipping_no,customer_id,
@@ -688,7 +688,7 @@ function validateReturnByCustomer(
         }
     }
 
-    $face=round((float)($row['effective_return_amount']??0),2);
+    $face=round((float)($row['effective_return_amount']??0),0,PHP_ROUND_HALF_UP);
 
     $stmt=mysqli_prepare($conn,"SELECT
         COALESCE(SUM(CASE WHEN UPPER(COALESCE(NULLIF(TRIM(payment_source),''),'INVOICE'))='RETURN' THEN ABS(COALESCE(bayar_amount,0)) ELSE 0 END),0) AS used_new,
@@ -828,6 +828,8 @@ $keterangan = trim((string)($_POST['keterangan'] ?? ''));
 $bankName = trim((string)($_POST['bank_name'] ?? ''));
 $remarks = trim((string)($_POST['remarks'] ?? ''));
 $postedItems = $_POST['items'] ?? [];
+$postedReturnAllocations = $_POST['return_allocations'] ?? [];
+if (!is_array($postedReturnAllocations)) $postedReturnAllocations = [];
 $selectedReturnPosted = [];
 foreach ($postedReturns as $retItem) {
     if (!is_array($retItem) || !isset($retItem['selected']) || (string)$retItem['selected'] !== '1') continue;
@@ -863,7 +865,7 @@ if ($nominalCash < 0 || $nominalTitip < 0) {
 
 $selectedPosted = [];
 
-foreach ($postedItems as $item) {
+foreach ($postedItems as $formIndex => $item) {
     if (!is_array($item)) continue;
 
     $selected =
@@ -888,7 +890,7 @@ foreach ($postedItems as $item) {
         $key='CORRECTION|'.$cid;
         if (isset($selectedPosted[$key])) redirectWithAlert('error','Koreksi Invoice terpilih ganda.','edit_bayar&bayar_no='.urlencode($bayarNo));
         $selectedPosted[$key]=['source'=>'CORRECTION','correction_id'=>$cid,
-            'pay_now'=>round(parseNumber($item['pay_now']??0),0)];
+            'pay_now'=>round(parseNumber($item['pay_now']??0),0), 'form_index'=>(string)$formIndex];
         continue;
     }
 
@@ -921,6 +923,7 @@ foreach ($postedItems as $item) {
 
         $selectedPosted[$key] = [
             'source' => 'OPENING',
+            'form_index' => (string)$formIndex,
             'opening_id' => $openingId,
             'opening_effect_piutang' => null,
             'invoice_no' => '',
@@ -974,6 +977,7 @@ foreach ($postedItems as $item) {
 
     $selectedPosted[$key] = [
         'source' => 'INVOICE',
+        'form_index' => (string)$formIndex,
         'opening_id' => 0,
         'invoice_no' => $invoiceNo,
         'shipping_no' => $shippingNo,
@@ -1124,7 +1128,7 @@ try {
             $requestedPaymentTotal+=$payNow;
             $absoluteRequestedPaymentTotal+=abs($payNow);
             $validItems[]=[
-                'source'=>'CORRECTION','correction_id'=>(int)$cor['correction_id'],
+                'source'=>'CORRECTION','form_index'=>(string)$posted['form_index'],'correction_id'=>(int)$cor['correction_id'],
                 'correction_no'=>(string)$cor['correction_no'],
                 'opening_id'=>null,'opening_sign'=>-1,'invoice_no'=>'',
                 'invoice_date'=>(string)$cor['correction_date'],'shipping_no'=>'',
@@ -1190,6 +1194,7 @@ try {
 
             $validItems[] = [
                 'source' => 'OPENING',
+                'form_index' => (string)$posted['form_index'],
                 'opening_id' => (int)$opening['opening_id'],
                 'opening_effect_piutang' =>
                     array_key_exists((int)$opening['opening_id'], $existingOpeningEffectMap)
@@ -1251,6 +1256,7 @@ try {
 
         $validItems[] = [
             'source' => 'INVOICE',
+            'form_index' => (string)$posted['form_index'],
             'opening_id' => null,
             'opening_sign' => 1,
             'invoice_no' => (string)$shipping['invoice_no'],
@@ -1326,6 +1332,59 @@ try {
         $validated = validateReturnByCustomer($conn,$rid,$customerIdPosted,$bayarNo,$requestedUse);
         $validatedReturns[$rid]=$validated;
         $selectedReturnAmount += (float)$validated['use_amount'];
+    }
+
+    /* Same explicit return allocation as save_bayar.php. For edit, keep
+     * RETURN standalone legacy intact; only combined return + debt needs mapping. */
+    $returnAllocationRecords = [];
+    $returnAllocationByItem = [];
+    $targetItemsByFormIndex = [];
+    foreach ($validItems as $vItem) {
+        $vSource = (string)($vItem['source'] ?? 'INVOICE');
+        $isPositive = $vSource === 'INVOICE' || ($vSource === 'OPENING' && (int)($vItem['opening_sign'] ?? 1) > 0);
+        if ($isPositive && (float)($vItem['pay_now'] ?? 0) > 0.01) {
+            $targetItemsByFormIndex[(string)$vItem['form_index']] = $vItem;
+        }
+    }
+    if ($validatedReturns && $targetItemsByFormIndex) {
+        $allocatedByReturn = [];
+        foreach ($postedReturnAllocations as $formReturnIndex => $allocRows) {
+            if (!is_array($allocRows)) throw new Exception('Format alokasi retur tidak valid.');
+            if (!array_key_exists($formReturnIndex, $postedReturns)) throw new Exception('Nomor retur alokasi tidak ditemukan.');
+            $retPosted = $postedReturns[$formReturnIndex];
+            $retId = trim((string)($retPosted['return_id'] ?? ''));
+            if (!isset($validatedReturns[$retId])) throw new Exception('Retur alokasi belum dipilih.');
+            foreach ($allocRows as $formTargetIndex => $rawAmount) {
+                $amount = round(parseNumber($rawAmount), 0, PHP_ROUND_HALF_UP);
+                if ($amount < 0) throw new Exception('Alokasi retur tidak boleh negatif.');
+                if ($amount <= 0.01) continue;
+                $idx = (string)$formTargetIndex;
+                if (!isset($targetItemsByFormIndex[$idx])) throw new Exception('Invoice tujuan retur tidak dipilih atau tidak valid.');
+                $target = $targetItemsByFormIndex[$idx];
+                $allocatedByReturn[$retId] = ($allocatedByReturn[$retId] ?? 0) + $amount;
+                $returnAllocationByItem[$idx] = ($returnAllocationByItem[$idx] ?? 0) + $amount;
+                $returnAllocationRecords[] = [
+                    'return_id' => $retId,
+                    'target_source' => (string)$target['source'],
+                    'invoice_no' => (string)($target['invoice_no'] ?? ''),
+                    'shipping_no' => (string)($target['shipping_no'] ?? ''),
+                    'opening_id' => ($target['source'] === 'OPENING' ? (int)$target['opening_id'] : null),
+                    'amount' => $amount
+                ];
+            }
+        }
+        foreach ($validatedReturns as $retId => $ret) {
+            if (abs(($allocatedByReturn[$retId] ?? 0) - (float)$ret['use_amount']) > 0.01)
+                throw new Exception('Total alokasi retur '.$retId.' harus sama dengan Dipakai Sekarang.');
+        }
+        foreach ($targetItemsByFormIndex as $idx => $item) {
+            if (($returnAllocationByItem[$idx] ?? 0) > (float)$item['pay_now'] + 0.01)
+                throw new Exception('Alokasi retur melebihi Bayar Sekarang pada Invoice/Saldo Awal tujuan.');
+        }
+        $resTable = mysqli_query($conn, "SHOW TABLES LIKE 'bayar_return_allocation'");
+        if (!$resTable || mysqli_num_rows($resTable) === 0) throw new Exception('Tabel bayar_return_allocation belum dibuat.');
+    } elseif ($validatedReturns && $selectedPosted) {
+        throw new Exception('Retur bersama transaksi lain memerlukan Invoice/Saldo Awal (+) tujuan dengan Bayar Sekarang > 0.');
     }
 
     $selectedTotal = round($selectedTotal, 2);
@@ -1680,7 +1739,9 @@ try {
              */
             /* bayar_amount Invoice tetap GROSS; Retur dicatat terpisah NEGATIF. */
             $detailAmount = round($requestedDetailAmount, 2);
-            $detailReturnApplied = min($remainingReturnCreditForCash, $detailAmount);
+            $detailReturnApplied = $returnAllocationRecords
+                ? (float)($returnAllocationByItem[(string)$item['form_index']] ?? 0.0)
+                : min($remainingReturnCreditForCash, $detailAmount);
             $remainingReturnCreditForCash -= $detailReturnApplied;
             if (abs($remainingReturnCreditForCash) < 0.0001) $remainingReturnCreditForCash = 0;
 
@@ -1776,13 +1837,13 @@ try {
     /* Pemakaian Retur: satu baris per return_id, nilai pembayaran NEGATIF. */
     foreach ($validatedReturns as $retUse) {
         $blankInvoiceNo=''; $blankShippingNo=''; $blankInvoiceDate=null; $blankOpeningId=null;
-        $returnPaymentSource='RETURN'; $detailReturnId=(string)$retUse['return_id'];
+        $returnPaymentSource='RETURN'; $blankOpeningEffectPiutang=null; $detailReturnId=(string)$retUse['return_id'];
         $returnFaceAmount=round((float)$retUse['face_amount'],2);
         $returnPayAmount=-1*round((float)$retUse['use_amount'],2);
         $returnSisaAfter=round((float)$retUse['available_after'],2);
         $zeroAmount=0.0;
         $returnOnlyRemarks=$remarks!==''?$remarks:'Pemakaian Retur Customer';
-        mysqli_stmt_bind_param($stmtDetail,'sssisissdddddss',$bayarNo,$blankInvoiceNo,$blankShippingNo,$blankOpeningId,$returnPaymentSource,$detailReturnId,$blankInvoiceDate,$returnFaceAmount,$zeroAmount,$zeroAmount,$returnPayAmount,$returnSisaAfter,$returnOnlyRemarks,$username);
+        mysqli_stmt_bind_param($stmtDetail,'sssisissdddddss',$bayarNo,$blankInvoiceNo,$blankShippingNo,$blankOpeningId,$returnPaymentSource,$blankOpeningEffectPiutang,$detailReturnId,$blankInvoiceDate,$returnFaceAmount,$zeroAmount,$zeroAmount,$returnPayAmount,$returnSisaAfter,$returnOnlyRemarks,$username);
         mysqli_stmt_execute($stmtDetail);
     }
 
@@ -1798,6 +1859,29 @@ try {
             'Sisa Kredit Saldo Awal: Rp ' .
             number_format($remainingOpeningCreditForPayment, 2, ',', '.')
         );
+    }
+
+    /* Refresh only allocation entries belonging to this bayar_no.
+     * Never change legacy head/detail payment amounts solely for allocation. */
+    $resTable = mysqli_query($conn, "SHOW TABLES LIKE 'bayar_return_allocation'");
+    if ($resTable && mysqli_num_rows($resTable) > 0) {
+        $stmtDeleteAlloc = mysqli_prepare($conn, "DELETE FROM bayar_return_allocation WHERE bayar_no = ?");
+        mysqli_stmt_bind_param($stmtDeleteAlloc, 's', $bayarNo);
+        mysqli_stmt_execute($stmtDeleteAlloc);
+        mysqli_stmt_close($stmtDeleteAlloc);
+        if ($returnAllocationRecords) {
+            $stmtAlloc = mysqli_prepare($conn, "INSERT INTO bayar_return_allocation
+                (bayar_no, return_id, target_source, invoice_no, shipping_no, opening_id, allocated_amount, created_at)
+                VALUES (?,?,?,?,?,?,?,NOW())");
+            foreach ($returnAllocationRecords as $alloc) {
+                $aRet = $alloc['return_id']; $aSource = $alloc['target_source'];
+                $aInv = $alloc['invoice_no']; $aShip = $alloc['shipping_no'];
+                $aOpen = $alloc['opening_id']; $aAmt = $alloc['amount'];
+                mysqli_stmt_bind_param($stmtAlloc, 'sssssid', $bayarNo, $aRet, $aSource, $aInv, $aShip, $aOpen, $aAmt);
+                mysqli_stmt_execute($stmtAlloc);
+            }
+            mysqli_stmt_close($stmtAlloc);
+        }
     }
 
     /*
