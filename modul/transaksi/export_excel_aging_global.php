@@ -384,17 +384,17 @@ $agingSafeEndDate = mysqli_real_escape_string($conn, $endDate ?? date('Y-m-d'));
  * tidak untuk kolom BAYAR / Formula 1 yang sudah cocok dengan Finance. */
 $agingAllocInvoiceExists = $agingHasReturnAllocation ? "EXISTS (
     SELECT 1 FROM bayar_return_allocation bra_check
-    WHERE bra_check.bayar_no = db.bayar_no
+    WHERE bra_check.bayar_no COLLATE utf8mb4_general_ci = db.bayar_no COLLATE utf8mb4_general_ci
       AND bra_check.target_source = 'INVOICE'
-      AND bra_check.invoice_no = db.invoice_no
-      AND COALESCE(TRIM(bra_check.shipping_no),'') = COALESCE(TRIM(db.shipping_no),'')
+      AND bra_check.invoice_no COLLATE utf8mb4_general_ci = db.invoice_no COLLATE utf8mb4_general_ci
+      AND COALESCE(TRIM(bra_check.shipping_no),'') COLLATE utf8mb4_general_ci = COALESCE(TRIM(db.shipping_no),'') COLLATE utf8mb4_general_ci
 )" : '0=1';
 /* Retur yang sudah dialokasikan eksplisit ke invoice tujuan tidak boleh
  * sekaligus mengurangi invoice sumber retur pada laporan periode yang sama. */
 $agingExcludeSourceReturn = $agingHasReturnAllocation ? "AND NOT EXISTS (
     SELECT 1 FROM bayar_return_allocation bra_source
-    JOIN head_bayar hb_source ON hb_source.bayar_no = bra_source.bayar_no
-    WHERE bra_source.return_id = hri.return_id
+    JOIN head_bayar hb_source ON hb_source.bayar_no COLLATE utf8mb4_general_ci = bra_source.bayar_no COLLATE utf8mb4_general_ci
+    WHERE bra_source.return_id COLLATE utf8mb4_general_ci = hri.return_id COLLATE utf8mb4_general_ci
       AND hb_source.bayar_date <= '{$agingSafeEndDate}'
 )" : '';
 
