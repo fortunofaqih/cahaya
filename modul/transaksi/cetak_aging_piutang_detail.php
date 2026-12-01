@@ -4798,7 +4798,7 @@ $printPageUnits = 0;
 
 // Batas konservatif agar satu halaman tidak terpotong oleh browser.
 // Ukuran kertas cetak report ini: 377.8mm x 279.4mm landscape.
-$maxPrintUnitsPerPage = 44;
+$maxPrintUnitsPerPage = 50;
 
 $flushPrintPage = static function () use (&$printPages, &$printPageRows, &$printPageUnits) {
     if (!empty($printPageRows)) {
@@ -4886,7 +4886,9 @@ if (empty($printPages)) {
     }
 
     body {
-        font-family: "Courier New", Courier, monospace;
+        font-family: "Arial Narrow", Arial, sans-serif;
+        font-weight: 200;
+        letter-spacing: 0;
         font-size: 15px;
         color: #000;
         background: #eef1f5;
@@ -4965,20 +4967,21 @@ if (empty($printPages)) {
         width: 100%;
         border-collapse: collapse;
         table-layout: fixed;
-        font-size: 13px;
+        font-size: 14px;
+        line-height: 1.08;
     }
 
     th {
         border-top: 1px solid #000;
         border-bottom: 1px solid #000;
-        padding: 8px 6px;
+        padding: 4px 4px;
         text-align: center;
         font-weight: bold;
         white-space: nowrap;
     }
 
     td {
-        padding: 6px 6px;
+        padding: 2px 4px;
         vertical-align: middle;
         white-space: nowrap;
     }
@@ -4999,8 +5002,8 @@ if (empty($printPages)) {
     }
 
     .city-row td {
-        padding-top: 12px;
-        padding-bottom: 5px;
+        padding-top: 6px;
+        padding-bottom: 2px;
         font-weight: bold;
         font-size: 14px;
         border-top: 1px solid #000;
@@ -5011,8 +5014,8 @@ if (empty($printPages)) {
         border-bottom: 1px solid #000;
         font-weight: bold;
         background: #f7f7f7;
-        padding-top: 6px;
-        padding-bottom: 6px;
+        padding-top: 3px;
+        padding-bottom: 3px;
     }
 
     .grand-total td {
@@ -5020,14 +5023,14 @@ if (empty($printPages)) {
         border-bottom: 2px solid #000;
         font-weight: bold;
         background: #e8e8e8;
-        padding-top: 8px;
-        padding-bottom: 8px;
+        padding-top: 4px;
+        padding-bottom: 4px;
     }
 
-    .return-negative {
-        color: #a00000;
-        font-weight: bold;
-    }
+   .return-negative {
+    color: #000000 !important;
+    font-weight: bold;
+}
 
     .text-right { text-align: right; }
     .text-center { text-align: center; }
@@ -5063,6 +5066,14 @@ if (empty($printPages)) {
         body {
             padding: 0;
             background: #fff;
+        }
+         body,
+        .print-report,
+        .print-report table,
+        .print-report th,
+        .print-report td,
+        .print-report span {
+            color: #000000 !important;
         }
 
         .no-print { display: none !important; }
@@ -5149,36 +5160,38 @@ if (empty($printPages)) {
         table {
             width: 100% !important;
             table-layout: fixed !important;
-            font-size: 8pt;
-            line-height: 1.05;
+            font-size: 9pt;
+            line-height: 1.02;
         }
 
         th {
-            padding: 1.8mm 0.8mm;
+            padding: 0.9mm 0.35mm;
             font-weight: bold;
         }
 
         td {
-            padding: 1.3mm 0.8mm;
+            padding: 0.50mm 0.35mm;
         }
+
+        .money-cell { letter-spacing: -0.15pt; }
 
         .customer-col { width: 60mm !important; }
         .money-col { width: 30.58mm !important; } /* 60 + 30.58*10 = 365.8mm, pas */
 
         .city-row td {
-            font-size: 8pt;
-            padding-top: 2.2mm;
-            padding-bottom: 0.9mm;
+            font-size: 9pt;
+            padding-top: 0.9mm;
+            padding-bottom: 0.4mm;
         }
 
         .city-total td {
-            padding-top: 1.3mm;
-            padding-bottom: 1.3mm;
+            padding-top: 0.65mm;
+            padding-bottom: 0.65mm;
         }
 
         .grand-total td {
-            padding-top: 1.6mm;
-            padding-bottom: 1.6mm;
+            padding-top: 0.8mm;
+            padding-bottom: 0.8mm;
         }
 
         .report-note {
