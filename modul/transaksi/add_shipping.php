@@ -1497,29 +1497,19 @@ function validateToleranceBeforeSubmit() {
 
         if (!totals[invId]) {
             totals[invId] = {
-                qty: 0,
                 qtyPack: 0,
-                orderQty: parseFloat($row.attr('data-order-qty')) || 0,
                 orderQtyPack: parseFloat($row.attr('data-order-qty-pack')) || 0,
                 row: $row
             };
             names[invId] = $row.find('.inv-name-display').val() || '';
         }
 
-        totals[invId].qty += parseFloat($row.find('.qty-shipping').val()) || 0;
         totals[invId].qtyPack += parseFloat($row.find('.qty-pack-shipping').val()) || 0;
     });
 
     Object.keys(totals).forEach(function(invId) {
         var t = totals[invId];
-        var maxQty = t.orderQty * factor;
         var maxQtyPack = t.orderQtyPack * factor;
-
-        if (t.orderQty > 0 && t.qty > maxQty + 0.00001) {
-            valid = false;
-            t.row.addClass('tolerance-warning-row');
-            message += invId + ' - ' + names[invId] + ': Qty kirim ' + formatDecimal(t.qty) + ' melebihi batas ' + formatDecimal(maxQty) + ' (Order ' + formatDecimal(t.orderQty) + ' + tolerance ' + formatDecimal(tolerance) + '%).\n';
-        }
 
         if (t.orderQtyPack > 0 && t.qtyPack > maxQtyPack + 0.00001) {
             valid = false;
@@ -1529,7 +1519,7 @@ function validateToleranceBeforeSubmit() {
     });
 
     if (!valid) {
-        alert('Gagal Simpan: jumlah kirim melebihi tolerance order.\n\n' + message);
+        alert('Gagal Simpan: Qty Pack kirim melebihi tolerance order.\n\n' + message);
     }
 
     return valid;

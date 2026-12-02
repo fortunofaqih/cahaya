@@ -416,7 +416,7 @@ try {
         }
     }
 
-    // Validasi tolerance server-side.
+    // Validasi tolerance Qty Pack server-side.
     // Validasi hanya terhadap total input pada dokumen shipping yang sedang diedit.
     // Tidak mengakumulasi shipping lain; kekurangan/riwayat kirim akan ditangani di report terpisah.
     $tolerance = getOrderTolerance($conn, $order_no);
@@ -428,11 +428,9 @@ try {
         if (!isset($current_by_inventory[$inv])) {
             $current_by_inventory[$inv] = [
                 'inventory_name' => $item['inventory_name'],
-                'qty_shipping' => 0,
                 'qty_pack_shipping' => 0
             ];
         }
-        $current_by_inventory[$inv]['qty_shipping'] += $item['qty_shipping'];
         $current_by_inventory[$inv]['qty_pack_shipping'] += $item['qty_pack_shipping'];
     }
 
@@ -441,23 +439,12 @@ try {
             throw new Exception("Inventory $inv tidak ditemukan pada Sales Order $order_no.");
         }
 
-        $order_qty = (float)$so_limits[$inv]['order_qty'];
         $order_qty_pack = (float)$so_limits[$inv]['order_qty_pack'];
 
-        $max_qty = $order_qty + ($order_qty * $tolerance / 100);
         $max_qty_pack = $order_qty_pack + ($order_qty_pack * $tolerance / 100);
 
-        $total_qty_on_this_shipping = (float)$cur['qty_shipping'];
         $total_qty_pack_on_this_shipping = (float)$cur['qty_pack_shipping'];
 
-        if ($order_qty > 0 && $total_qty_on_this_shipping > ($max_qty + 0.0001)) {
-            throw new Exception(
-                "Qty shipping inventory $inv melebihi tolerance order. " .
-                "Order: " . number_format($order_qty, 2) . ", Tolerance: " . number_format($tolerance, 2) . "%, " .
-                "Maksimal per dokumen shipping: " . number_format($max_qty, 2) . ", " .
-                "Total input edit ini: " . number_format($total_qty_on_this_shipping, 2) . "."
-            );
-        }
 
         if ($order_qty_pack > 0 && $total_qty_pack_on_this_shipping > ($max_qty_pack + 0.0001)) {
             throw new Exception(

@@ -2128,21 +2128,19 @@ if (!$auto_generate_shipping_no) {
 
         }
 
-        // Validasi tolerance hanya untuk barang fisik.
+        // Validasi tolerance hanya untuk Qty Pack barang fisik.
 
         // Inventory Jasa (JS) tidak memiliki Qty sehingga tidak ikut tolerance.
 
         if (!$isServiceItem) {
 
-        // Contoh: order 90 KG tolerance 10% => maksimal input pada dokumen ini 99 KG.
+        // Contoh: order 100 BAL tolerance 10% => maksimal Qty Pack pada dokumen ini 110 BAL.
 
         // Shipping sebelumnya tidak ikut dihitung di sini.
 
-        $orderQty = (float)$soQtyMap[$inventory_id]['order_qty'];
 
         $orderQtyPack = (float)$soQtyMap[$inventory_id]['order_qty_pack'];
 
-        $maxQty = $orderQty + ($orderQty * $tolerance / 100);
 
         $maxQtyPack = $orderQtyPack + ($orderQtyPack * $tolerance / 100);
 
@@ -2152,7 +2150,6 @@ if (!$auto_generate_shipping_no) {
 
             $currentShippingMap[$inventory_id] = [
 
-                    'qty' => 0,
 
                     'qty_pack' => 0,
 
@@ -2162,31 +2159,11 @@ if (!$auto_generate_shipping_no) {
 
 
 
-        $newTotalQty = $currentShippingMap[$inventory_id]['qty'] + $qty_shipping;
 
         $newTotalQtyPack = $currentShippingMap[$inventory_id]['qty_pack'] + $qty_pack_shipping;
 
 
 
-        if ($orderQty > 0 && $newTotalQty > ($maxQty + 0.0001)) {
-
-                mysqli_rollback($conn);
-
-                failAndBack(
-
-                    'Qty shipping inventory ' . $inventory_id . ' melebihi tolerance order. ' .
-
-                    'Order Qty: ' . number_format($orderQty, 2, '.', ',') . ', ' .
-
-                    'Tolerance: ' . number_format($tolerance, 2, '.', ',') . '%, ' .
-
-                    'Maksimal per dokumen shipping: ' . number_format($maxQty, 2, '.', ',') . ', ' .
-
-                    'Total input shipping ini: ' . number_format($newTotalQty, 2, '.', ',') . '.'
-
-                );
-
-            }
 
 
 
@@ -2212,7 +2189,6 @@ if (!$auto_generate_shipping_no) {
 
 
 
-        $currentShippingMap[$inventory_id]['qty'] = $newTotalQty;
 
         $currentShippingMap[$inventory_id]['qty_pack'] = $newTotalQtyPack;
 
