@@ -19,6 +19,7 @@ function parseDateR($v,$f){
     return $f;
 }
 /**
+ * register penjualan global detail
  * Normalisasi tampilan Shipping No menjadi 6 digit.
  * - Jika nilai hanya digit dan panjang < 6 -> pad leading zero.
  * - Jika sudah 6 digit atau mengandung non-digit -> biarkan apa adanya.
@@ -178,6 +179,8 @@ function sortIconR($column, $currentSort, $currentDir) {
  * seluruh Rp kategori tetap sama dengan subtotal invoice.
  */
 $sql = "
+SELECT * FROM (
+
 SELECT
     di.invoice_no,
     di.shipping_no,
@@ -239,7 +242,7 @@ SELECT
                 END
             )
         ELSE 0
-    END AS allocation_basis
+    END AS allocation_basis, 0 AS is_manual, 0 AS manual_amount, NULL AS manual_category
 
 FROM det_invoice di
 INNER JOIN head_invoice hi
@@ -266,24 +269,37 @@ WHERE hi.invoice_date BETWEEN ? AND ?
   AND UPPER(COALESCE(di.invoice_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(di.shipping_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(hs.order_no,'')) NOT LIKE '%CP-MCP%'
+ AND COALESCE(hi.invoice_type,'NORMAL') <> 'OTHER_CUSTOMER'
+
+UNION ALL
+SELECT hi.invoice_no, NULL, hi.invoice_date, hi.customer_name,
+ COALESCE(hi.grand_total,0), COALESCE(hi.subtotal,0), im.id, im.inventory_name,
+ COALESCE((SELECT MIN(mi.category) FROM m_inventory mi WHERE TRIM(mi.inventory_id) COLLATE utf8mb4_general_ci=TRIM(im.inventory_id) COLLATE utf8mb4_general_ci),''),
+ CASE WHEN im.qty_pack>0 AND UPPER(TRIM(COALESCE(im.uom_pack,''))) NOT IN ('','KG') THEN im.qty_pack ELSE im.qty END,
+ CASE WHEN UPPER(TRIM(im.uom))='KG' THEN im.qty WHEN UPPER(TRIM(im.uom_pack))='KG' THEN im.qty_pack ELSE 0 END,
+ ABS(im.subtotal), 1, COALESCE(hi.subtotal * im.subtotal / NULLIF((SELECT SUM(im2.subtotal) FROM det_invoice_manual im2 WHERE im2.invoice_no=hi.invoice_no),0),0), im.category
+ FROM head_invoice hi INNER JOIN det_invoice_manual im ON im.invoice_no=hi.invoice_no
+ WHERE hi.invoice_date BETWEEN ? AND ? AND hi.invoice_type='OTHER_CUSTOMER'
+ AND UPPER(COALESCE(hi.invoice_no,'')) NOT LIKE '%CP-MCP%'
+) report_rows
 
 ORDER BY
     CASE
         WHEN '{$sort}' = 'shipping_no'
-            THEN LPAD(di.shipping_no, 6, '0')
+            THEN LPAD(shipping_no, 6, '0')
         WHEN '{$sort}' = 'invoice_no'
-            THEN di.invoice_no
-        ELSE di.shipping_no
+            THEN invoice_no
+        ELSE shipping_no
     END {$orderDirection},
-    hi.invoice_date ASC,
-    di.shipping_no ASC,
-    di.invoice_no ASC,
-    ds.id ASC
+    invoice_date ASC,
+    shipping_no ASC,
+    invoice_no ASC,
+    shipping_detail_id ASC
 ";
 
 $stmt=mysqli_prepare($conn,$sql);
 if(!$stmt) die('SQL Register Penjualan Global Detail Error: '.h(mysqli_error($conn)));
-mysqli_stmt_bind_param($stmt,'ss',$startDate,$endDate);
+mysqli_stmt_bind_param($stmt, 'ssss', $startDate, $endDate, $startDate, $endDate);
 mysqli_stmt_execute($stmt);
 $res=mysqli_stmt_get_result($stmt);
 
@@ -293,7 +309,8 @@ $grand=emptyGrandR();
 $shippingGroups=[];
 
 while($item=mysqli_fetch_assoc($res)){
-    $g=classifyCategoryDetailR($item['inventory_name'], $item['inventory_category']);
+    $manualCategory = strtoupper(trim((string)($item['manual_category'] ?? '')));
+    $g = in_array($manualCategory,['PP','KERTAS','PE','PE WARNA','HD','HD WARNA','HD KRESEK','HD SABLON','PP SABLON','TALI KG','TALI LOS','BAHAN','TERPAL','BOX','SEDOTAN','LAIN-LAIN'],true) ? (in_array($manualCategory,['PP','KERTAS','PE','PE WARNA'],true) ? null : $manualCategory) : classifyCategoryDetailR($item['inventory_name'], $item['inventory_category']);
 
     // Global Detail hanya menampilkan kategori yang termasuk daftar detail.
     if($g===null || !in_array($g,$cats,true)){
@@ -307,10 +324,16 @@ while($item=mysqli_fetch_assoc($res)){
             'shipping_no'=>$item['shipping_no'],
             'invoice_no'=>$item['invoice_no'],
             'customer_name'=>$item['customer_name'],
-            'total'=>(float)$item['total_invoice_shipping'],
-            'penjualan'=>(float)$item['penjualan_shipping'],
+            'total'=>!empty($item['is_manual']) ? 0.0 : (float)$item['total_invoice_shipping'],
+            'penjualan'=>!empty($item['is_manual']) ? 0.0 : (float)$item['penjualan_shipping'],
             'items'=>[]
         ];
+    }
+
+    // Manual: hanya nilai kategori yang lolos filter Global Detail.
+    if (!empty($item['is_manual'])) {
+        $shippingGroups[$key]['total'] += (float)$item['manual_amount'];
+        $shippingGroups[$key]['penjualan'] += (float)$item['manual_amount'];
     }
 
     $shippingGroups[$key]['items'][]=[

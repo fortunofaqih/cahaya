@@ -65,6 +65,7 @@ function appIcon($name) {
     return $icons[$name] ?? '';
 }
 
+$canOtherInvoice = true;
 $today = date('Y-m-d');
 $start_date = parseInvoiceDate($_GET['start_date'] ?? '', $today);
 $end_date = parseInvoiceDate($_GET['end_date'] ?? '', $today);
@@ -141,6 +142,7 @@ $where_sql = 'WHERE ' . implode(' AND ', $where);
 $sql = "
     SELECT
         hi.invoice_no,
+        hi.invoice_type,
         hi.invoice_date,
         hi.customer_name,
         hi.customer_address,
@@ -279,7 +281,7 @@ $detailSql = "
         ON dso.order_no = hs.order_no
        AND dso.inventory_id = ds.inventory_id
     INNER JOIN head_invoice hi ON hi.invoice_no = di.invoice_no
-    $where_sql  
+    $where_sql AND hi.invoice_type <> 'OTHER_CUSTOMER'
     ORDER BY di.invoice_no, di.shipping_date, di.shipping_no, ds.id
 ";
 
@@ -296,6 +298,23 @@ if ($detailStmt) {
 
     mysqli_stmt_close($detailStmt);
 }
+// Manual detail: same filters, no join to SO or shipping.
+$manualSql = "SELECT hi.invoice_no, NULL AS shipping_no, NULL AS shipping_date,
+    NULL AS order_no, m.inventory_id, m.inventory_name, m.qty AS qty_shipping,
+    m.uom AS uom_shipping, m.qty_pack AS qty_pack_shipping,
+    m.uom_pack AS uom_pack_shipping, 0 AS qty_detail_shipping,
+    NULL AS uom_detail_shipping, m.price AS invoice_price,
+    m.subtotal AS invoice_subtotal, NULL AS remarks_inventory_shipping
+    FROM det_invoice_manual m INNER JOIN head_invoice hi ON hi.invoice_no = m.invoice_no
+    $where_sql AND hi.invoice_type = 'OTHER_CUSTOMER' ORDER BY hi.invoice_no, m.id";
+$manualStmt = mysqli_prepare($conn, $manualSql);
+mysqli_stmt_bind_param($manualStmt, $types, ...$params);
+mysqli_stmt_execute($manualStmt);
+$manualResult = mysqli_stmt_get_result($manualStmt);
+while ($manualRow = mysqli_fetch_assoc($manualResult)) {
+    $invoiceDetails[$manualRow['invoice_no']][] = $manualRow;
+}
+mysqli_stmt_close($manualStmt);
 ?>
 
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
@@ -515,10 +534,17 @@ if ($detailStmt) {
             <span class="app-icon title-icon"><?= appIcon('invoice') ?></span>
             Invoice
         </h5>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <?php if ($canOtherInvoice): ?>
+        <a href="index.php?page=add_invoice_other_customer" class="btn-vs btn-primary">
+            <span class="app-icon"><?= appIcon('plus') ?></span> Add Invoice Other Customer
+        </a>
+        <?php endif; ?>
         <a href="index.php?page=add_invoice" class="btn-vs btn-success">
             <span class="app-icon"><?= appIcon('plus') ?></span>
             Create New Invoice
         </a>
+        </div>
     </div>
 
     <div class="filter-card d-print-none">
@@ -611,6 +637,7 @@ if ($detailStmt) {
                     <?php while ($row = mysqli_fetch_assoc($result)): ?>
                         <?php
                             $invoiceNo = (string)($row['invoice_no'] ?? '');
+                            $isOther = ($row['invoice_type'] ?? 'NORMAL') === 'OTHER_CUSTOMER';
                             $statusText = (string)($row['status'] ?? 'Open');
                             $statusClass = strtolower($statusText) === 'close' ? 'badge-close' : 'badge-open';
                             $paymentTerm = $row['payment_term'] ?: $row['days'];
@@ -624,13 +651,16 @@ if ($detailStmt) {
 										<span class="app-icon"><?= appIcon('expand') ?></span>
 									</button>
 
-									<a class="btn-vs btn-warning btn-action"
-									   href="modul/transaksi/edit_invoice.php?invoice_no=<?= urlencode($invoiceNo) ?>"
+									<?php if (!$isOther || $canOtherInvoice): ?>
+<a class="btn-vs btn-warning btn-action"
+									   href="<?= $isOther ? 'index.php?page=edit_invoice_other_customer&amp;invoice_no=' : 'modul/transaksi/edit_invoice.php?invoice_no=' ?><?= urlencode($invoiceNo) ?>"
 									   title="Edit Invoice">
 										<span class="app-icon"><?= appIcon('edit') ?></span>
 									</a>
 
-									<a class="btn-vs btn-primary btn-action"
+									<?php endif; ?>
+                                    <?php if (!$isOther): ?>
+                                    <a class="btn-vs btn-primary btn-action"
 									   href="modul/transaksi/cetak_invoice.php?invoice_no=<?= urlencode($row['invoice_no']) ?>"
 									   target="_blank"
 									   title="Cetak harga invoice">
@@ -650,10 +680,11 @@ if ($detailStmt) {
 									   title="Delete">
 										<span class="app-icon"><?= appIcon('delete') ?></span>
 									</a>
+                                    <?php endif; ?>
 								</td>
-                            <td class="text-bold text-blue"><?= h($invoiceNo) ?></td>
+                            <td class="text-bold text-blue"><?= h($invoiceNo) ?><?php if ($isOther): ?><br><small>OTHER CUSTOMER</small><?php endif; ?></td>
                             <td><?= h(formatDateDisplay($row['invoice_date'])) ?></td>
-                            <td><?= h($row['shipping_nos']) ?></td>
+                            <td><?= $isOther ? '-' : h($row['shipping_nos']) ?></td>
                             <td><?= h($row['customer_name']) ?></td>
                             <td><?= h($row['customer_address']) ?></td>
                             <td><?= h($row['customer_city']) ?></td>
@@ -663,8 +694,8 @@ if ($detailStmt) {
                             <td><?= h($paymentTerm) ?></td>
                             <td><?= h($row['currency']) ?></td>
                             <td class="text-right">Rp <?= h(formatMoney($row['down_payment'])) ?></td>
-                            <td class="text-right">Rp <?= h(formatMoney($row['invoice_total_calc'])) ?></td>
-                            <td class="text-right text-bold">Rp <?= h(formatMoney($row['invoice_total_calc'])) ?></td>
+                            <td class="text-right">Rp <?= h(formatMoney($isOther ? $row['subtotal'] : $row['invoice_total_calc'])) ?></td>
+                            <td class="text-right text-bold">Rp <?= h(formatMoney($isOther ? $row['grand_total'] : $row['invoice_total_calc'])) ?></td>
                             <td><?= h($row['remarks_invoice']) ?></td>
                             <!--<td class="text-center"><span class="<?= h($statusClass) ?>"><?= h($statusText) ?></span></td>-->
                             <td><?= h($row['create_user']) ?></td>

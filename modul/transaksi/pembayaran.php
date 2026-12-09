@@ -409,6 +409,67 @@ foreach ($titipBalances as $cid => $titipInfo) {
 }
 
 // ============================================================
+// Kredit historis khusus: sumber sama dengan Kartu Piutang.
+// Tidak membuat head/detail bayar baru dan tidak menambah kas/titip.
+// ============================================================
+if ($customer_id === '' || in_array($customer_id, ['C0000029', 'C0000035'], true)) {
+    require_once __DIR__ . '/kartu_piutang_kredit_khusus.php';
+    $hasCreditRows = false;
+    foreach (['C0000029', 'C0000035'] as $creditCid) {
+        if ($customer_id !== '' && $customer_id !== $creditCid) continue;
+        $creditData = kp_kredit_khusus($conn, $creditCid, $start_date, $end_date);
+        foreach ($creditData['rows'] as $credit) {
+            $amount = (float)$credit['pembayaran'];
+            if ($credit['ref_sort'] === 'HIST_CREDIT_KAYU_CREATE_B-000000804') {
+                $matched = false;
+                foreach ($rows as &$paymentRow) {
+                    if ($paymentRow['bayar_no'] === 'B-000000804' &&
+                        $paymentRow['customer_id'] === $creditCid &&
+                        $paymentRow['bayar_date'] === $credit['trans_date']) {
+                        // Tambah sekali pada total efektif, bukan nominal kas/header.
+                        $paymentRow['total_bayar_display'] += $amount;
+                        $paymentRow['keterangan'] .= ' | Penyesuaian non-kas Rp ' . formatMoney($amount);
+                        $paymentRow['credit_reference_locked'] = true;
+                        $matched = true;
+                        break;
+                    }
+                }
+                unset($paymentRow);
+                if (!$matched) throw new RuntimeException('Referensi pembayaran Kayu Mas B-000000804 tidak ditemukan pada tanggal penyesuaian.');
+                continue;
+            }
+            // Penyelesaian non-kas standalone: tidak mempunyai nomor bayar asli.
+            $custStmt = mysqli_prepare($conn, 'SELECT customer, city FROM m_customer WHERE customer_id=? LIMIT 1');
+            mysqli_stmt_bind_param($custStmt, 's', $creditCid);
+            mysqli_stmt_execute($custStmt);
+            $custInfo = mysqli_fetch_assoc(mysqli_stmt_get_result($custStmt)) ?: [];
+            mysqli_stmt_close($custStmt);
+            $rows[] = [
+                'bayar_no' => '-', 'bayar_date' => $credit['trans_date'],
+                'customer_id' => $creditCid,
+                'customer_name' => $custInfo['customer'] ?? ($creditCid === 'C0000029' ? 'SIGIT PLASTIK' : 'KAYU MAS'),
+                'customer_city' => $custInfo['city'] ?? '',
+                'total_bayar' => 0.0, 'cash_amount' => 0.0,
+                'bayar_amount' => $amount, 'nominal_bayar_display' => $amount,
+                'total_bayar_display' => $amount, 'titip_display' => 0.0,
+                'shipping_no' => 'KREDIT HISTORIS (-)', 'return_id' => '',
+                'keterangan' => 'Penyelesaian Kredit Historis (Non-kas)' . ($creditCid === 'C0000035' ? ' | Ref. B-000000804' : ''),
+                'bank_name' => '-', 'payment_source' => 'HIST_CREDIT_ADJUSTMENT',
+                'is_titip_only' => false, 'is_return_only' => false,
+                'is_credit_adjustment' => true,
+            ];
+            $hasCreditRows = true;
+        }
+    }
+    if ($hasCreditRows) {
+        // PHP 8 stable sort: urutan existing dengan tanggal sama tetap dipertahankan.
+        usort($rows, static function ($a, $b) {
+            return strcmp((string)$b['bayar_date'], (string)$a['bayar_date']);
+        });
+    }
+}
+
+// ============================================================
 // TOTAL FOOTER
 // ============================================================
 $total_bayar = 0.0;
@@ -683,7 +744,7 @@ foreach ($rows as $row) {
             <tbody>
                 <?php if (empty($rows)): ?>
                     <tr>
-                        <td colspan="16" class="text-center" style="padding:15px;color:#777;">
+                        <td colspan="15" class="text-center" style="padding:15px;color:#777;">
                             Tidak ada data pembayaran / saldo titip.
                         </td>
                     </tr>
@@ -713,17 +774,21 @@ foreach ($rows as $row) {
                             <td class="money-cell">Rp <?= h(formatMoney($row['titip_display'])) ?></td>
                             <td class="money-cell">Rp <?= h(formatMoney($row['total_bayar_display'] ?? $row['bayar_amount'])) ?></td>
                             <td class="text-center">
-                                <?php if (!$isTitipOnly): ?>
+                                <?php if (!empty($row['is_credit_adjustment'])): ?>
+                                    <span style="color:#856404;font-weight:700;">Non-kas</span>
+                                <?php elseif (!$isTitipOnly): ?>
                                     <a class="btn-vs btn-warning" href="index.php?page=edit_bayar&bayar_no=<?= urlencode($row['bayar_no']) ?>">
                                         <span class="app-icon"><?= appIcon('edit') ?></span>
                                         Edit
                                     </a>
+                                    <?php if (empty($row['credit_reference_locked'])): ?>
                                     <a class="btn-vs btn-danger"
                                        href="modul/transaksi/delete_bayar.php?bayar_no=<?= urlencode($row['bayar_no']) ?>"
                                        onclick="return confirm('Yakin ingin menghapus pembayaran <?= h($row['bayar_no']) ?> ?')">
                                         <span class="app-icon"><?= appIcon('delete') ?></span>
                                         Delete
                                     </a>
+                                    <?php endif; ?>
                                 <?php else: ?>
                                     <span style="color:#856404;font-weight:700;">Saldo Titip</span>
                                 <?php endif; ?>
@@ -734,7 +799,7 @@ foreach ($rows as $row) {
             </tbody>
             <tfoot>
                 <tr>
-                    <td colspan="11" class="text-right">TOTAL</td>
+                    <td colspan="10" class="text-right">TOTAL</td>
                     <td class="money-cell">Rp <?= h(formatMoney($total_bayar)) ?></td>
                     <td class="money-cell">Rp <?= h(formatMoney($total_cash)) ?></td>
                     <td class="money-cell">Rp <?= h(formatMoney($total_titip)) ?></td>

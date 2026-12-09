@@ -1617,6 +1617,10 @@ pay_base AS (
         */
         0 AS is_legacy_target,
         CASE
+            /* KREDIT HISTORIS AKTIVASI: pembayaran negatif, tanpa uang keluar. */
+            WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) = 'HIST_CREDIT_ACTIVATE'
+            THEN COALESCE(db.bayar_amount, 0)
+
             /*
              * KOREKSI INVOICE - signed negatif dari detail_bayar.
              * Sebelumnya jatuh ke GREATEST(...,0) sehingga BAYAR = 0.
@@ -1725,6 +1729,7 @@ pay_base AS (
 
         CASE
             WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'RETURN'
+             AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'HIST_CREDIT_ACTIVATE'
              AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'CORRECTION'
              AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'OPENING'
              AND COALESCE(db.opening_id,0) = 0
@@ -3124,6 +3129,38 @@ if (tableExists($conn, 'aging_bucket_reclassification')) {
     mysqli_stmt_close($stmtBucketReclass);
 }
 
+/* PENYELESAIAN KREDIT CUSTOMER (sumber TERPISAH dari detail_titip).
+ * Posting bulan berjalan tampil pada TITIP negatif. Posting bulan sebelumnya
+ * menjadi carry-forward Saldo Awal. Tanpa tabel baru, hasil existing identik.
+ * Tidak mengubah mutasi TITIP normal / head_bayar / Kartu Piutang. */
+$creditSettlementPre = [];
+$creditSettlementPeriod = [];
+if ($startDate >= '2026-12-01' && tableExists($conn, 'customer_credit_settlement')) {
+    $stmtCreditSettlement = mysqli_prepare($conn, "
+        SELECT customer_id,
+               SUM(CASE WHEN settlement_date < ? THEN
+                    CASE WHEN entry_type='REVERSAL' THEN -amount ELSE amount END
+                    ELSE 0 END) AS pre_amount,
+               SUM(CASE WHEN settlement_date BETWEEN ? AND ? THEN
+                    CASE WHEN entry_type='REVERSAL' THEN -amount ELSE amount END
+                    ELSE 0 END) AS period_amount
+        FROM customer_credit_settlement
+        WHERE settlement_date >= '2026-12-01' AND settlement_date <= ?
+        GROUP BY customer_id
+    ");
+    mysqli_stmt_bind_param($stmtCreditSettlement, 'ssss', $startDate, $startDate, $endDate, $endDate);
+    mysqli_stmt_execute($stmtCreditSettlement);
+    $resCreditSettlement = mysqli_stmt_get_result($stmtCreditSettlement);
+    while ($csr = mysqli_fetch_assoc($resCreditSettlement)) {
+        $creditCid = trim((string)$csr['customer_id']);
+        if (!isset($masterCustomers[$creditCid])) continue;
+        $creditSettlementPre[$creditCid] = (float)$csr['pre_amount'];
+        $creditSettlementPeriod[$creditCid] = (float)$csr['period_amount'];
+        if (abs((float)$csr['period_amount']) > 0.0001) $hasPeriodActivity[$creditCid] = true;
+    }
+    mysqli_stmt_close($stmtCreditSettlement);
+}
+
 /* Source marker khusus retur CP-MCP dalam bulan laporan.
  * Nilai ini hanya menjadi pengaman penempatan bucket; angka Formula 1
  * dan mekanisme retur existing tetap memakai $sqlReturnAgg.
@@ -3311,6 +3348,9 @@ foreach ($masterCustomers as $cid => $m) {
         + (float)$c['period_titip']
         + (float)$adj['period_bayar'];
 
+    /* Carry-forward kredit yang sudah diselesaikan pada bulan SEBELUM filter. */
+    $saldoAwal += (float)($creditSettlementPre[$cid] ?? 0.0);
+
     $saldoAwal += $adj['period_awal'];
 
     /*
@@ -3331,7 +3371,8 @@ foreach ($masterCustomers as $cid => $m) {
 
     $periodTitip =
         $periodTitipMovement
-        + (float)$adj['period_titip'];
+        + (float)$adj['period_titip']
+        - (float)($creditSettlementPeriod[$cid] ?? 0.0); /* TITIP khusus negatif */
 
     /*
      * Titip belum digunakan adalah credit balance Aging.

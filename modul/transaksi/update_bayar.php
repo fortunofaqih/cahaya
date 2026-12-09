@@ -1,4 +1,6 @@
 <?php
+// OTHER_CUSTOMER: tagihan tanpa Shipping menggunakan invoice_no dan shipping_no kosong pada pembayaran.
+// Validasi tipe invoice di database; invoice normal tetap wajib memiliki Shipping.
 /*
  * RULE NILAI RETUR CP-MCP:
  * - CP-MCP memakai grand_total.
@@ -38,6 +40,19 @@ include __DIR__ . '/../../koneksi.php';
 
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 mysqli_set_charset($conn, 'utf8mb4');
+
+/* Jalur khusus non-kas; request normal tidak berubah. */
+if (isset($_POST['bkk_action'])) {
+    require_once __DIR__ . '/bayar_kredit_khusus.php';
+    bkk_kayu_handle($conn,'create');
+}
+
+
+if (($_POST['bayar_no']??null)==='B-000000804') {
+    require_once __DIR__.'/bayar_kredit_khusus.php';
+    try { $ks=bkk_kayu_state($conn); if($ks['create']) throw new RuntimeException('Pembayaran referensi kredit Kayu Mas dikunci setelah penyesuaian.'); }
+    catch(Throwable $e) { $_SESSION['alert']='<div class="alert alert-danger">'.bkk_escape($e->getMessage()).'</div>';header('Location: ../../index.php?page=edit_bayar&bayar_no=B-000000804');exit; }
+}
 
 function redirectWithAlert($type, $message, $page = 'pembayaran') {
     $_SESSION['alert'] = "
@@ -269,7 +284,7 @@ function getShippingForUpdate(
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no) AS shipping_no,
+            COALESCE(TRIM(di.shipping_no), '') AS shipping_no,
             MAX(di.shipping_date) AS shipping_date,
 
             SUM(
@@ -280,19 +295,21 @@ function getShippingForUpdate(
                 END
             ) AS shipping_amount,
 
-            (
+            CASE WHEN hi.invoice_type = 'OTHER_CUSTOMER' THEN 1 ELSE (
                 SELECT COUNT(DISTINCT TRIM(di_count.shipping_no))
                 FROM det_invoice di_count
                 WHERE di_count.invoice_no = hi.invoice_no
                   AND COALESCE(TRIM(di_count.shipping_no), '') <> ''
-            ) AS shipping_count
+            ) END AS shipping_count
 
         FROM head_invoice hi
         INNER JOIN det_invoice di
             ON di.invoice_no = hi.invoice_no
 
         WHERE hi.invoice_no = ?
-          AND TRIM(di.shipping_no) = ?
+          AND COALESCE(TRIM(di.shipping_no), '') = ?
+          AND ((COALESCE(hi.invoice_type, 'NORMAL') <> 'OTHER_CUSTOMER' AND COALESCE(TRIM(di.shipping_no), '') <> '')
+               OR (hi.invoice_type = 'OTHER_CUSTOMER' AND di.shipping_no IS NULL))
           AND UPPER(COALESCE(hi.invoice_no, '')) NOT LIKE '%CP-MCP%'
           AND UPPER(COALESCE(TRIM(di.shipping_no), '')) NOT LIKE '%CP-MCP%'
 
@@ -303,7 +320,7 @@ function getShippingForUpdate(
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no)
+            hi.invoice_type, COALESCE(TRIM(di.shipping_no), '')
 
         LIMIT 1
         FOR UPDATE
@@ -936,7 +953,7 @@ foreach ($postedItems as $formIndex => $item) {
     $invoiceNo = trim((string)($item['invoice_no'] ?? ''));
     $shippingNo = trim((string)($item['shipping_no'] ?? ''));
 
-    if ($invoiceNo === '' || $shippingNo === '') {
+    if ($invoiceNo === '') {
         redirectWithAlert(
             'error',
             'Ada Invoice / Shipping terpilih yang tidak lengkap.',

@@ -1,0 +1,31 @@
+Baik, sekarang penyebabnya sudah terkonfirmasi. Kelima invoice SIGIT PLASTIK (C0000029) ternyata sudah lunas seluruhnya.
+Invoice	Nilai Invoice	Sudah Dibayar	Sisa
+INV/2026/000434	Rp6.000.000	Rp6.000.000	Rp0
+INV/2026/000433	Rp15.600.000	Rp15.600.000	Rp0
+INV/2026/000306	Rp12.000.000	Rp12.000.000	Rp0
+INV/2026/000263	Rp1.680.000	Rp1.680.000	Rp0
+INV/2026/000264	Rp2.400.000	Rp2.400.000	Rp0
+
+Seluruh invoice juga tidak memiliki retur terkait.
+Jadi, mengapa dropdown Invoice / Shipping kosong?
+Karena memang tidak ada invoice SIGIT yang masih mempunyai sisa piutang. Ini sesuai dengan validasi program, bukan bug pada dropdown.
+Bagaimana dengan kredit Rp80.000 yang sudah diaktifkan?
+Kredit tersebut tetap aman tersimpan:
+Komponen	Status
+Nomor aktivasi	B-000000837
+Kredit tersedia	Rp80.000
+Kredit digunakan	Rp0
+Sisa kredit	Rp80.000
+
+Tidak perlu melakukan transaksi tambahan sekarang.
+Ketika SIGIT mempunyai invoice baru
+Misalnya SIGIT melakukan pembelian baru sebesar Rp500.000.
+1. Buat invoice melalui proses penjualan normal.
+2. Setelah invoice tersimpan, buka Add Bayar → Kelola Kredit Historis.
+3. Pada bagian Gunakan Kredit untuk Invoice, pilih kredit SIGIT yang tersedia.
+4. Invoice baru yang belum lunas akan muncul sebagai pilihan.
+5. Gunakan kredit Rp80.000, sehingga sisa invoice menjadi Rp420.000.
+6. Sisa Rp420.000 dapat dilunasi melalui Add Bayar seperti biasa.
+Kesimpulan: untuk kasus SIGIT, tidak diperlukan revisi dropdown. Logika penyaringan invoice sudah sesuai dan tidak perlu kita ubah.
+
+Yang perlu diperiksa berikutnya cukup Aging Piutang Desember 2026 dan Kartu Piutang SIGIT, untuk memastikan transaksi aktivasi B-000000837 menghasilkan BAYAR -Rp80.000 dan Saldo Akhir Rp0, tanpa mengubah saldo bulan-bulan sebelumnya.

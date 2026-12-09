@@ -32,6 +32,7 @@ if (!isset($_SESSION['username'])) {
 }
 
 include __DIR__ . '/../../koneksi.php';
+require_once __DIR__ . '/kartu_piutang_kredit_khusus.php';
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 mysqli_set_charset($conn, 'utf8mb4');
 
@@ -456,6 +457,9 @@ function buildKartuPiutangAllCustomer($conn, $customer_id, $start_date, $end_dat
             (float)($prePay['payment_before'] ?? 0);
         $preTitipUsed =
             (float)($prePay['titip_used_before'] ?? 0);
+        /* Kredit historis khusus: carry-forward berdasarkan tanggal transaksi ledger. */
+        $kpKreditKhusus = kp_kredit_khusus($conn, $customer_id, $start_date, $end_date);
+        $prePayment += $kpKreditKhusus['before'];
 
         /*
          * Titip masuk sebelum Start Date tetap mengikuti ledger existing:
@@ -960,6 +964,10 @@ function buildKartuPiutangAllCustomer($conn, $customer_id, $start_date, $end_dat
                 'ref_sort' => '',
                 'historical_only' => 0,
             ];
+        }
+
+        foreach ($kpKreditKhusus['rows'] as $kpRow) {
+            $periodRows[] = $kpRow;
         }
 
         usort($periodRows, static function ($a, $b) {

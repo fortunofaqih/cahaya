@@ -351,6 +351,8 @@ if ($customerSafe !== '') {
 */
 
 $sql = "
+SELECT * FROM (
+
 
     SELECT
 
@@ -438,7 +440,7 @@ $sql = "
 
             LIMIT 1
 
-        ) AS subtotal
+        ) AS subtotal, ds.id AS row_id
 
 
 
@@ -465,20 +467,31 @@ $sql = "
 
 
     $where
+ AND COALESCE(hi.invoice_type,'NORMAL') <> 'OTHER_CUSTOMER'
+
+UNION ALL
+SELECT hi.customer_id, hi.customer_name, hi.invoice_no, hi.invoice_date,
+ NULL AS shipping_no, NULL AS order_no,
+ im.inventory_id, im.inventory_name, im.qty, im.uom, im.qty_pack, im.uom_pack,
+ 0, NULL, CASE WHEN im.qty>0 THEN im.subtotal/im.qty ELSE NULL END,
+ im.price, im.subtotal, im.id
+ FROM head_invoice hi INNER JOIN det_invoice_manual im ON im.invoice_no=hi.invoice_no
+ $where AND hi.invoice_type='OTHER_CUSTOMER'
+) report_rows
 
 
 
     ORDER BY
 
-        hi.customer_name ASC,
+        customer_name ASC,
 
-        hi.invoice_date ASC,
+        invoice_date ASC,
 
-        hi.invoice_no ASC,
+        invoice_no ASC,
 
-        di.shipping_no ASC,
+        shipping_no ASC,
 
-        ds.id ASC
+        row_id ASC
 
 ";
 

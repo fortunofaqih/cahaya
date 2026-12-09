@@ -23,6 +23,7 @@ function parseDateR($v,$f){
     return $f;
 }
 /**
+ * cetak register penjulan dinamis
  * Normalisasi tampilan Shipping No menjadi 6 digit.
  * - Jika nilai hanya digit dan panjang < 6 -> pad leading zero.
  * - Jika sudah 6 digit atau mengandung non-digit -> biarkan apa adanya.
@@ -260,6 +261,8 @@ function sortIconR($column,$currentSort,$currentDir){
 |--------------------------------------------------------------------------
 */
 $sql = "
+SELECT * FROM (
+
 SELECT
     di.invoice_no,
     di.shipping_no,
@@ -331,7 +334,7 @@ SELECT
             )
 
         ELSE 0
-    END AS allocation_basis
+    END AS allocation_basis, NULL AS manual_category
 
 FROM det_invoice di
 INNER JOIN head_invoice hi
@@ -363,24 +366,36 @@ WHERE hi.invoice_date BETWEEN ? AND ?
   AND UPPER(COALESCE(di.invoice_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(di.shipping_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(hs.order_no,'')) NOT LIKE '%CP-MCP%'
+ AND COALESCE(hi.invoice_type,'NORMAL') <> 'OTHER_CUSTOMER'
+
+UNION ALL
+SELECT hi.invoice_no, NULL, hi.invoice_date, hi.customer_name,
+ COALESCE(hi.grand_total,0), COALESCE(hi.subtotal,0), im.id, im.inventory_name,
+ CASE WHEN im.qty_pack>0 AND UPPER(TRIM(COALESCE(im.uom_pack,''))) NOT IN ('','KG') THEN im.qty_pack ELSE im.qty END,
+ CASE WHEN UPPER(TRIM(im.uom))='KG' THEN im.qty WHEN UPPER(TRIM(im.uom_pack))='KG' THEN im.qty_pack ELSE 0 END,
+ ABS(im.subtotal), im.category
+ FROM head_invoice hi INNER JOIN det_invoice_manual im ON im.invoice_no=hi.invoice_no
+ WHERE hi.invoice_date BETWEEN ? AND ? AND hi.invoice_type='OTHER_CUSTOMER'
+ AND UPPER(COALESCE(hi.invoice_no,'')) NOT LIKE '%CP-MCP%'
+) report_rows
 
 ORDER BY
     CASE
         WHEN '{$sort}' = 'shipping_no'
-            THEN LPAD(di.shipping_no, 6, '0')
+            THEN LPAD(shipping_no, 6, '0')
         WHEN '{$sort}' = 'invoice_no'
-            THEN di.invoice_no
-        ELSE di.shipping_no
+            THEN invoice_no
+        ELSE shipping_no
     END {$orderDirection},
-    hi.invoice_date ASC,
-    di.shipping_no ASC,
-    di.invoice_no ASC,
-    ds.id ASC
+    invoice_date ASC,
+    shipping_no ASC,
+    invoice_no ASC,
+    shipping_detail_id ASC
 ";
 
 $stmt=mysqli_prepare($conn,$sql);
 if(!$stmt) die('SQL Cetak Register Penjualan Dinamis Error: '.h(mysqli_error($conn)));
-mysqli_stmt_bind_param($stmt,'ss',$startDate,$endDate);
+mysqli_stmt_bind_param($stmt, 'ssss', $startDate, $endDate, $startDate, $endDate);
 mysqli_stmt_execute($stmt);
 $res=mysqli_stmt_get_result($stmt);
 
@@ -410,7 +425,7 @@ while($item=mysqli_fetch_assoc($res)){
     }
 
     $shippingGroups[$key]['items'][]=[
-        'category'=>classifyCategoryDinamisR($item['inventory_name']),
+        'category'=>(in_array(strtoupper(trim((string)($item['manual_category'] ?? ''))),['PP','KERTAS','PE','PE WARNA','HD','HD WARNA','HD KRESEK','HD SABLON','PP SABLON','TALI KG','TALI LOS','BAHAN','TERPAL','BOX','SEDOTAN','LAIN-LAIN'],true) ? (strtoupper(trim((string)($item['manual_category'] ?? ''))) === 'LAIN-LAIN' ? 'LAIN LAIN DETAIL' : strtoupper(trim((string)($item['manual_category'] ?? '')))) : classifyCategoryDinamisR($item['inventory_name'])),
         'qty'=>(float)$item['category_qty'],
         'qty_kg'=>(float)$item['category_qty_kg'],
         'basis'=>(float)$item['allocation_basis']

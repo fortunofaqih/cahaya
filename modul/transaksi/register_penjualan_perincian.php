@@ -60,6 +60,7 @@ function classifyCategoryR($inventoryName) {
     if ($n === '') return null;
 
     /*
+    * Register penjualan perincian
      * KHUSUS BAHAN
      * Disamakan dengan Register Penjualan Global Detail.
      *
@@ -213,6 +214,8 @@ foreach ($allCategories as $cat) {
  * Shipping dipakai hanya untuk mengetahui inventory, kategori, dan quantity.
  */
 $sql = "
+SELECT * FROM (
+
 SELECT
     di.invoice_no,
     di.shipping_no,
@@ -248,7 +251,7 @@ END AS row_qty,
             END
         )
         ELSE 0
-    END AS allocation_basis
+    END AS allocation_basis, NULL AS manual_category
 FROM det_invoice di
 INNER JOIN head_invoice hi
     ON TRIM(hi.invoice_no) = TRIM(di.invoice_no)
@@ -273,14 +276,25 @@ WHERE hi.invoice_date BETWEEN ? AND ?
   AND UPPER(COALESCE(di.invoice_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(di.shipping_no,'')) NOT LIKE '%CP-MCP%'
   AND UPPER(COALESCE(hs.order_no,'')) NOT LIKE '%CP-MCP%'
-ORDER BY di.invoice_no, di.shipping_no, ds.id
+ AND COALESCE(hi.invoice_type,'NORMAL') <> 'OTHER_CUSTOMER'
+
+UNION ALL
+SELECT hi.invoice_no, NULL, COALESCE(hi.subtotal,0), im.id, im.inventory_name,
+ CASE WHEN (CASE WHEN UPPER(TRIM(COALESCE(im.category,''))) IN ('PP','KERTAS','PE','PE WARNA','HD','HD WARNA','HD KRESEK','HD SABLON','PP SABLON','TALI KG','TALI LOS','BAHAN','TERPAL','BOX','SEDOTAN','LAIN-LAIN') THEN UPPER(TRIM(im.category)) IN ('KERTAS','TERPAL','BOX') ELSE UPPER(COALESCE(im.inventory_name,'')) REGEXP '(^|[^A-Z])(KERTAS|TERPAL|BOX)([^A-Z]|$)' END)
+ THEN CASE WHEN im.qty_pack>0 THEN im.qty_pack ELSE im.qty END ELSE im.qty END,
+ ABS(im.subtotal), im.category
+ FROM head_invoice hi INNER JOIN det_invoice_manual im ON im.invoice_no=hi.invoice_no
+ WHERE hi.invoice_date BETWEEN ? AND ? AND hi.invoice_type='OTHER_CUSTOMER'
+ AND UPPER(COALESCE(hi.invoice_no,'')) NOT LIKE '%CP-MCP%'
+) report_rows
+ORDER BY invoice_no, shipping_no, shipping_detail_id
 ";
 
 $stmt = mysqli_prepare($conn, $sql);
 if (!$stmt) {
     die('SQL Register Penjualan Perincian Error: ' . h(mysqli_error($conn)));
 }
-mysqli_stmt_bind_param($stmt, 'ss', $startDate, $endDate);
+mysqli_stmt_bind_param($stmt, 'ssss', $startDate, $endDate, $startDate, $endDate);
 mysqli_stmt_execute($stmt);
 $res = mysqli_stmt_get_result($stmt);
 
@@ -296,7 +310,8 @@ while ($row = mysqli_fetch_assoc($res)) {
         ];
     }
 
-    $cat = classifyCategoryR($row['inventory_name']);
+    $manualCategory = strtoupper(trim((string)($row['manual_category'] ?? '')));
+    $cat = in_array($manualCategory,['PP','KERTAS','PE','PE WARNA','HD','HD WARNA','HD KRESEK','HD SABLON','PP SABLON','TALI KG','TALI LOS','BAHAN','TERPAL','BOX','SEDOTAN','LAIN-LAIN'],true) ? $manualCategory : classifyCategoryR($row['inventory_name']);
     if ($cat === null || !isset($summary[$cat])) continue;
 
     $shippingGroups[$key]['items'][] = [

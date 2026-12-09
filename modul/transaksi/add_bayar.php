@@ -1,4 +1,6 @@
 <?php
+// OTHER_CUSTOMER: tagihan tanpa Shipping menggunakan invoice_no dan shipping_no kosong pada pembayaran.
+// Validasi tipe invoice di database; invoice normal tetap wajib memiliki Shipping.
 /*
  * RULE NILAI RETUR CP-MCP:
  * - Retur CP-MCP memakai grand_total sebagai nominal kredit customer.
@@ -167,7 +169,7 @@ $sqlShipping = "
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no) AS shipping_no,
+            COALESCE(TRIM(di.shipping_no), '') AS shipping_no,
             MAX(di.shipping_date) AS shipping_date,
             MAX(di.order_no) AS order_no,
 
@@ -188,18 +190,19 @@ $sqlShipping = "
                 0
             ) AS shipping_amount,
 
-            (
+            CASE WHEN hi.invoice_type = 'OTHER_CUSTOMER' THEN 1 ELSE (
                 SELECT COUNT(DISTINCT TRIM(di_count.shipping_no))
                 FROM det_invoice di_count
                 WHERE di_count.invoice_no = hi.invoice_no
                   AND COALESCE(TRIM(di_count.shipping_no), '') <> ''
-            ) AS shipping_count
+            ) END AS shipping_count
 
         FROM head_invoice hi
         INNER JOIN det_invoice di
             ON di.invoice_no = hi.invoice_no
 
-        WHERE COALESCE(TRIM(di.shipping_no), '') <> ''
+        WHERE ((COALESCE(hi.invoice_type, 'NORMAL') <> 'OTHER_CUSTOMER' AND COALESCE(TRIM(di.shipping_no), '') <> '')
+               OR (hi.invoice_type = 'OTHER_CUSTOMER' AND di.shipping_no IS NULL))
 
           /*
            * CUT-OFF 31-Jul-2026:
@@ -222,7 +225,7 @@ $sqlShipping = "
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no)
+            hi.invoice_type, COALESCE(TRIM(di.shipping_no), '')
     ) src
 
     /* Pembayaran modern per pasangan invoice + shipping. */
@@ -784,6 +787,31 @@ if ($stmtSaldoTitipCustomer) {
     );
 }
 
+/* KHUSUS SIGIT: daftar customer untuk panel adjustment non-kas. */
+require_once __DIR__ . '/bayar_kredit_khusus.php';
+$bkkSigit = false; $bkkSigitExisting = null; $bkkSigitError = '';
+try {
+    $bkkSigitMaster = bkk_one($conn, "SELECT customer_id, customer, address, city FROM m_customer WHERE customer_id='C0000029' AND COALESCE(is_active,'Checked')='Checked' LIMIT 1");
+    if ($bkkSigitMaster) {
+        $bkkSigitExisting = bkk_existing($conn,bkk_case('SIGIT'));
+        $bkkSigit = !$bkkSigitExisting;
+        if ($bkkSigit && !isset($paymentCustomers['C0000029'])) {
+            $bkkSigitTitip=bkk_one($conn,"SELECT COALESCE(SUM(balance_amount),0) AS saldo FROM head_titip WHERE customer_id='C0000029' AND balance_amount>0");
+            $paymentCustomers['C0000029'] = ['customer_id'=>'C0000029','customer_name'=>$bkkSigitMaster['customer'],'customer_address'=>$bkkSigitMaster['address'],'customer_city'=>$bkkSigitMaster['city'],'saldo_titip'=>(float)($bkkSigitTitip['saldo']??0)];
+        }
+    }
+} catch (Throwable $e) { error_log('Panel Sigit: '.$e->getMessage()); $bkkSigit=false; }
+
+$bkkKayuAvailable=false;
+try {
+    $bkkKayuState=bkk_kayu_state($conn);
+    $bkkKayuAvailable=$bkkKayuState['create']&&!$bkkKayuState['settle']&&bkk_kayu_matches($conn);
+    if($bkkKayuAvailable&&!isset($paymentCustomers['C0000035'])) {
+        $m=bkk_one($conn,"SELECT customer,address,city FROM m_customer WHERE customer_id='C0000035' AND COALESCE(is_active,'Checked')='Checked'");
+        if($m) { $t=bkk_one($conn,"SELECT COALESCE(SUM(balance_amount),0) AS v FROM head_titip WHERE customer_id='C0000035' AND balance_amount>0"); $paymentCustomers['C0000035']=['customer_id'=>'C0000035','customer_name'=>$m['customer'],'customer_address'=>$m['address'],'customer_city'=>$m['city'],'saldo_titip'=>(float)$t['v']]; }
+    }
+} catch(Throwable $e) {error_log($e->getMessage());$bkkKayuAvailable=false;}
+
 uasort($paymentCustomers, function ($a, $b) {
     return strcasecmp(
         (string)($a['customer_name'] ?? ''),
@@ -865,6 +893,22 @@ uasort($paymentCustomers, function ($a, $b) {
     </a>
 </div>
 
+<?php if($bkkSigit): ?>
+<?php bkk_panel('SIGIT',$bkkSigitExisting,$bkkSigitError); ?>
+<script>
+document.addEventListener('DOMContentLoaded',function(){
+    const sel=document.getElementById('customer_selector'), panel=document.getElementById('bkk-panel');
+    if(!sel||!panel)return;
+    const sync=()=>{panel.hidden=sel.value!=='C0000029';};
+    sel.addEventListener('change',sync);
+    if(window.jQuery)window.jQuery(sel).on('change',sync);
+    sync();
+});
+</script>
+<?php endif; ?>
+<?php if($bkkKayuAvailable): bkk_kayu_form('settle',$bkkKayuState); ?>
+<script>document.addEventListener('DOMContentLoaded',function(){const s=document.getElementById('customer_selector'),p=document.getElementById('bkk-kayu-add-panel');if(!s||!p)return;const sync=()=>p.hidden=s.value!=='C0000035';s.addEventListener('change',sync);if(window.jQuery)window.jQuery(s).on('change',sync);sync();});</script>
+<?php endif; ?>
 <form method="POST" action="modul/transaksi/save_bayar.php" id="formBayar">
 <div class="form-card">
 
@@ -968,10 +1012,10 @@ uasort($paymentCustomers, function ($a, $b) {
                                 <input type="hidden" name="items[<?= $i ?>][invoice_amount]" value="<?= h($ship['shipping_amount']) ?>">
                                 <input type="hidden" name="items[<?= $i ?>][sisa_before]" value="<?= h($ship['sisa_shipping']) ?>">
                             </td>
-                            <td><strong>INVOICE</strong></td>
+                            <td><strong><?= $ship['shipping_no'] === '' ? 'OTHER CUSTOMER - BUY RETUR' : 'INVOICE' ?></strong></td>
                             <td><?= h($ship['invoice_no']) ?></td>
                             <td><?= h(formatDateDisplay($ship['invoice_date'])) ?></td>
-                            <td><?= h($ship['shipping_no']) ?></td>
+                            <td><?= h($ship['shipping_no'] === '' ? '-' : $ship['shipping_no']) ?></td>
                             <td><?= h(formatDateDisplay($ship['shipping_date'])) ?></td>
                             <td class="money">Rp <?= h(formatMoney($ship['shipping_amount'])) ?></td>
                             <td class="money">Rp <?= h(formatMoney($ship['paid_amount'])) ?></td>

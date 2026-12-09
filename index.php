@@ -187,6 +187,22 @@ switch ($page) {
     case 'invoice':
         include 'modul/transaksi/invoice.php';
         break;
+    case 'add_invoice_other_customer':
+        define('OC_ROUTED', true);
+        include 'modul/transaksi/add_invoice_other_customer.php';
+        break;
+    case 'save_invoice_other_customer':
+        define('OC_ROUTED', true);
+        include 'modul/transaksi/save_invoice_other_customer.php';
+        break;
+    case 'edit_invoice_other_customer':
+        define('OC_ROUTED', true);
+        include 'modul/transaksi/edit_invoice_other_customer.php';
+        break;
+    case 'update_invoice_other_customer':
+        define('OC_ROUTED', true);
+        include 'modul/transaksi/update_invoice_other_customer.php';
+        break;
     case 'add_invoice':
         include 'modul/transaksi/add_invoice.php';
         break;
@@ -381,6 +397,15 @@ switch ($page) {
         break;
   case 'cetak_history_qty':
         include 'modul/transaksi/cetak_history_qty.php';
+        break;
+    case 'penyelesaian_kredit':
+        include 'modul/transaksi/penyelesaian_kredit.php';
+        break;
+     case 'cetak_laporan_penyelesaian_kredit':
+        include 'modul/transaksi/cetak_laporan_penyelesaian_kredit.php';
+        break;
+     case 'kredit_historis_customer':
+        include 'modul/transaksi/kredit_historis_customer.php';
         break;
    
     // --- PROGRAM / KEAMANAN ---

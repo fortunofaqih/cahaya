@@ -1,4 +1,6 @@
 <?php
+// OTHER_CUSTOMER: tagihan tanpa Shipping menggunakan invoice_no dan shipping_no kosong pada pembayaran.
+// Validasi tipe invoice di database; invoice normal tetap wajib memiliki Shipping.
 
 /*
 
@@ -525,7 +527,7 @@ $sqlShipping = "
 
             hi.customer_city,
 
-            TRIM(di.shipping_no) AS shipping_no,
+            COALESCE(TRIM(di.shipping_no), '') AS shipping_no,
 
             MAX(di.shipping_date) AS shipping_date,
 
@@ -549,8 +551,7 @@ $sqlShipping = "
 
 
 
-            (
-
+            CASE WHEN hi.invoice_type = 'OTHER_CUSTOMER' THEN 1 ELSE (
                 SELECT COUNT(DISTINCT TRIM(di_count.shipping_no))
 
                 FROM det_invoice di_count
@@ -559,7 +560,7 @@ $sqlShipping = "
 
                   AND COALESCE(TRIM(di_count.shipping_no), '') <> ''
 
-            ) AS shipping_count
+            ) END AS shipping_count
 
 
 
@@ -573,7 +574,8 @@ $sqlShipping = "
 
         WHERE hi.customer_id = ?
 
-          AND COALESCE(TRIM(di.shipping_no), '') <> ''
+          AND ((COALESCE(hi.invoice_type, 'NORMAL') <> 'OTHER_CUSTOMER' AND COALESCE(TRIM(di.shipping_no), '') <> '')
+               OR (hi.invoice_type = 'OTHER_CUSTOMER' AND di.shipping_no IS NULL))
 
 
 
@@ -603,7 +605,7 @@ $sqlShipping = "
 
                       AND db_current_cutoff.invoice_no = hi.invoice_no
 
-                      AND TRIM(COALESCE(db_current_cutoff.shipping_no,'')) = TRIM(di.shipping_no)
+                      AND TRIM(COALESCE(db_current_cutoff.shipping_no,'')) = COALESCE(TRIM(di.shipping_no), '')
 
                       AND UPPER(COALESCE(NULLIF(TRIM(db_current_cutoff.payment_source),''),'INVOICE')) = 'INVOICE'
 
@@ -633,7 +635,7 @@ $sqlShipping = "
 
             hi.customer_city,
 
-            TRIM(di.shipping_no)
+            hi.invoice_type, COALESCE(TRIM(di.shipping_no), '')
 
     ) src
 
@@ -1367,6 +1369,14 @@ $saldoTitipAvailable =
 
 
 
+<?php
+$bkkKayuSpecial=false;$bkkKayuState=['create'=>false,'settle'=>false];
+if($customerId==='C0000035' && $bayarNo==='B-000000804') {
+    require_once __DIR__.'/bayar_kredit_khusus.php';
+    try { $bkkKayuState=bkk_kayu_state($conn); $bkkKayuSpecial=bkk_kayu_matches($conn); if(!$bkkKayuSpecial) throw new RuntimeException('Pembayaran OPENING asli berubah.'); bkk_kayu_form('create',$bkkKayuState); }
+    catch(Throwable $e) {echo '<div class="warning-box warning-danger">'.bkk_escape($e->getMessage()).'</div>';}
+}
+?>
 <form method="POST" action="modul/transaksi/update_bayar.php" id="formBayar">
 
 <input type="hidden" name="bayar_no" value="<?= h($bayarNo) ?>">
@@ -1564,13 +1574,13 @@ $saldoTitipAvailable =
 
                         </td>
 
-                        <td><strong>INVOICE</strong></td>
+                        <td><strong><?= $row['shipping_no'] === '' ? 'OTHER CUSTOMER' : 'INVOICE' ?></strong></td>
 
                         <td><?= h($row['invoice_no']) ?></td>
 
                         <td><?= h(formatDateDisplay($row['invoice_date'])) ?></td>
 
-                        <td><?= h($row['shipping_no']) ?></td>
+                        <td><?= h($row['shipping_no'] === '' ? '-' : $row['shipping_no']) ?></td>
 
                         <td><?= h(formatDateDisplay($row['shipping_date'])) ?></td>
 
@@ -1687,7 +1697,11 @@ $saldoTitipAvailable =
 
                         <td class="money">
 
-                            <input type="text"
+                            <?php if($bkkKayuSpecial && (int)$opening['opening_id']===14 && $openingChecked): ?>
+                            <input type="text" class="pay-now-input" id="bkk-kayu-amount" form="bkk-kayu-edit" value="<?= $bkkKayuState['create']?'32.530.600,00':'32.050.030,00' ?>" <?= $bkkKayuState['create']?'readonly':'required' ?> autocomplete="off">
+                            <small>Penyesuaian non-kas; simpan lewat tombol Update Penyesuaian Kayu Mas.</small>
+                            <?php endif; ?>
+                            <input type="<?= ($bkkKayuSpecial && (int)$opening['opening_id']===14 && $openingChecked)?'hidden':'text' ?>"
 
                                    class="pay-now-input js-pay-now"
 
@@ -1966,14 +1980,24 @@ $saldoTitipAvailable =
 
             <div class="ff">
 
-                <label>Total Bayar</label>
+                <label>Total Bayar<?= ($bkkKayuSpecial && $bkkKayuState['create']) ? ' (Termasuk Penyesuaian)' : '' ?></label>
 
                 <input type="text" id="total_bayar_display" class="payment-summary-input" readonly>
+                <?php if ($bkkKayuSpecial && $bkkKayuState['create']): ?>
+                    <small>Total pembayaran efektif, termasuk penyesuaian non-kas Kayu Mas.</small>
+                <?php endif; ?>
 
             </div>
 
 
 
+            <?php if ($bkkKayuSpecial && $bkkKayuState['create']): ?>
+            <div class="ff">
+                <label>Penyesuaian Kredit Historis (Non-kas)</label>
+                <input type="text" class="readonly-highlight" value="Rp <?= h(formatMoney(bkk_case('KAYU')['amount'])) ?>" readonly>
+                <small><?= $bkkKayuState['settle'] ? 'Kredit telah diselesaikan melalui Add Bayar terpisah.' : 'Kredit tersedia untuk penyelesaian melalui Add Bayar.' ?></small>
+            </div>
+            <?php endif; ?>
             <div class="ff field-full">
 
                 <div id="warningNominal" class="warning-box"></div>
@@ -2627,7 +2651,14 @@ function checkNominal() {
 
 
 
-    $('#total_bayar_display').val('Rp ' + formatRupiah(transactionTotal));
+    // Tampilan saja: adjustment CREATE sudah diverifikasi oleh bkk_kayu_state().
+    // Jangan menambah nominal_bayar, item OPENING, titip, atau nilai POST.
+    const savedKayuAdjustment = <?= json_encode(($bkkKayuSpecial && $bkkKayuState['create']) ? (float)bkk_case('KAYU')['amount'] : 0.0) ?>;
+    const savedKayuBaseTotal = <?= json_encode((float)($currentCash + $currentTitip)) ?>;
+    const displayTotal = savedKayuAdjustment > 0
+        ? savedKayuBaseTotal + savedKayuAdjustment
+        : transactionTotal;
+    $('#total_bayar_display').val('Rp ' + formatRupiah(displayTotal));
 
 
 
@@ -3007,7 +3038,25 @@ $(document).ready(function () {
 
 
 
+    // Kirim nominal dari baris OPENING melalui field milik form khusus Kayu Mas.
+    const kayuSpecialForm = document.getElementById('bkk-kayu-edit');
+    if (kayuSpecialForm) {
+        kayuSpecialForm.addEventListener('submit', function (event) {
+            const source = document.getElementById('bkk-kayu-amount');
+            const target = document.getElementById('bkk-kayu-requested');
+            if (!source || !target) {
+                event.preventDefault();
+                alert('Input Bayar Sekarang Kayu Mas tidak ditemukan. Muat ulang halaman.');
+                return;
+            }
+            target.value = source.value.trim();
+        });
+    }
+
     $('#formBayar').on('submit', function (e) {
+        const special=document.getElementById('bkk-kayu-amount');
+        if(special && parseNumber(special.value)!==32050030) { alert('Gunakan Update Penyesuaian Kayu Mas untuk nominal khusus.'); e.preventDefault(); return false; }
+
 
         const selected = selectedSummary();
 

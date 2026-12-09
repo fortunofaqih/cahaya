@@ -1,4 +1,6 @@
 <?php
+// OTHER_CUSTOMER: tagihan tanpa Shipping menggunakan invoice_no dan shipping_no kosong pada pembayaran.
+// Validasi tipe invoice di database; invoice normal tetap wajib memiliki Shipping.
 /*
  * RULE NILAI RETUR CP-MCP:
  * - Retur CP-MCP memakai grand_total sebagai nominal kredit customer.
@@ -43,6 +45,14 @@ include __DIR__ . '/../../koneksi.php';
 
 mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 mysqli_set_charset($conn, 'utf8mb4');
+
+/* Jalur khusus non-kas; request normal tidak berubah. */
+if (isset($_POST['bkk_action'])) {
+    require_once __DIR__ . '/bayar_kredit_khusus.php';
+    if (($_POST['bkk_action']??null)==='KAYU_SETTLE') bkk_kayu_handle($conn,'settle');
+    bkk_handle($conn,'SIGIT');
+}
+
 
 function redirectWithAlert($type, $message, $page = 'pembayaran') {
     $_SESSION['alert'] = "
@@ -376,7 +386,7 @@ function getShippingPaymentData(
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no) AS shipping_no,
+            COALESCE(TRIM(di.shipping_no), '') AS shipping_no,
             MAX(di.shipping_date) AS shipping_date,
             MAX(di.order_no) AS order_no,
 
@@ -391,19 +401,21 @@ function getShippingPaymentData(
                 0
             ) AS shipping_amount,
 
-            (
+            CASE WHEN hi.invoice_type = 'OTHER_CUSTOMER' THEN 1 ELSE (
                 SELECT COUNT(DISTINCT TRIM(di_count.shipping_no))
                 FROM det_invoice di_count
                 WHERE di_count.invoice_no = hi.invoice_no
                   AND COALESCE(TRIM(di_count.shipping_no), '') <> ''
-            ) AS shipping_count
+            ) END AS shipping_count
 
         FROM head_invoice hi
         INNER JOIN det_invoice di
             ON di.invoice_no = hi.invoice_no
 
         WHERE hi.invoice_no = ?
-          AND TRIM(di.shipping_no) = ?
+          AND COALESCE(TRIM(di.shipping_no), '') = ?
+          AND ((COALESCE(hi.invoice_type, 'NORMAL') <> 'OTHER_CUSTOMER' AND COALESCE(TRIM(di.shipping_no), '') <> '')
+               OR (hi.invoice_type = 'OTHER_CUSTOMER' AND di.shipping_no IS NULL))
           AND UPPER(COALESCE(hi.invoice_no, '')) NOT LIKE '%CP-MCP%'
           AND UPPER(COALESCE(TRIM(di.shipping_no), '')) NOT LIKE '%CP-MCP%'
 
@@ -414,7 +426,7 @@ function getShippingPaymentData(
             hi.customer_name,
             hi.customer_address,
             hi.customer_city,
-            TRIM(di.shipping_no)
+            hi.invoice_type, COALESCE(TRIM(di.shipping_no), '')
 
         LIMIT 1
         FOR UPDATE
@@ -1245,8 +1257,7 @@ foreach (
         );
 
     if (
-        $invoiceNo === '' ||
-        $shippingNo === ''
+        $invoiceNo === ''
     ) {
         redirectWithAlert(
             'error',

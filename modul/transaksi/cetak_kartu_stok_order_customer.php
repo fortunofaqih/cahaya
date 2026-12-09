@@ -441,28 +441,39 @@ $outstanding = [
 
 $hargaText = '-';
 
-// Harga/KG berdasarkan:
-// detail_sales_order.subtotal / detail_sales_order.quantity
-$qty_raw = (float)($order['quantity'] ?? 0);
-$subtotal_raw = (float)($order['subtotal'] ?? 0);
+// Harga per UoM Pack mengikuti kolom Harga pada cetak_sales_order.php.
+$price_raw = (float)($order['price'] ?? 0);
+$price_unit_raw = (float)($order['price_unit'] ?? 0);
+$uom_pack_raw = strtoupper(trim((string)($order['uom_pack'] ?? '')));
+$inventory_name = strtoupper(trim((string)($order['inventory_name'] ?? '')));
+$harga = 0.0;
 
-$harga_kg = 0.0;
-
-if ($qty_raw > 0 && $subtotal_raw > 0) {
-    $harga_kg = $subtotal_raw / $qty_raw;
-
-    // Cek pecahan terhadap kelipatan 1.000
-    $nilai_ribuan = $harga_kg / 1000;
-    $pecahan_ribuan = $nilai_ribuan - floor($nilai_ribuan);
-
-    // Jika pecahannya 0,98 atau lebih, bulatkan ke ribuan berikutnya
-    if ($pecahan_ribuan >= 0.98) {
-        $harga_kg = ceil($nilai_ribuan) * 1000;
-    }
+// Rule khusus inventory mengikuti cetak_sales_order.php.
+if (
+    (
+        strpos($inventory_name, 'PP ROLL BOLA') !== false
+        || strpos($inventory_name, 'PP ROLL MCP') !== false
+        || strpos($inventory_name, 'PE ROLL STOKAN SSB') !== false
+        || strpos($inventory_name, 'PE ROLL SSB') !== false
+        || strpos($inventory_name, 'PP CAHAYA BOLA') !== false
+        || strpos($inventory_name, 'PE ROLL BOLA') !== false
+        || strpos($inventory_name, 'PE ROLL KAYU MAS') !== false
+    )
+    && $price_unit_raw > 0
+    && $price_raw > 0
+) {
+    $harga = $price_unit_raw;
+} elseif ($price_raw > 0) {
+    $harga = $price_raw;
+} elseif ($price_unit_raw > 0) {
+    $harga = $price_unit_raw;
 }
 
-if ($harga_kg > 0) {
-    $hargaText = fmtNum($harga_kg) . ' / KG';
+if ($harga > 0) {
+    $hargaText = fmtNum($harga);
+    if ($uom_pack_raw !== '') {
+        $hargaText .= ' / ' . $uom_pack_raw;
+    }
 
     if (strtolower((string)$order['vat']) !== 'none' && trim((string)$order['vat']) !== '') {
         $hargaText .= ' + PPN';
