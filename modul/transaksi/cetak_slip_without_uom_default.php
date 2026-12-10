@@ -3,6 +3,7 @@
 // Format cetak untuk Surat Jalan pre-printed Marketing - Mode Default UOM
 // UPDATE: Menampilkan remarks shipping dengan format vertical
 // FIX: Perbaikan posisi agar tidak tumpang tindih
+// FIX 2: Perbaikan estimasi lebar karakter pada wrapItemName agar "PSS" tidak menimpa baris di bawah
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
@@ -141,20 +142,21 @@ function getItemNameWithRemarks($detail) {
     return $internalName;
 }
 
-// PERBAIKAN: Fungsi wrapItemName dengan estimasi yang lebih akurat
-function wrapItemName($text, $maxWidthMm = 70, $fontPt = 11, $maxLines = 4) {
+// PERBAIKAN 2: Estimasi lebar karakter Arial 11pt yang lebih akurat
+// untuk huruf kapital (konservatif) + margin aman dari lebar kolom CSS.
+function wrapItemName($text, $maxWidthMm = 62, $fontPt = 11, $maxLines = 4) {
     $text = preg_replace('/\s+/', ' ', trim((string)$text));
 
     if ($text === '') {
         return [''];
     }
 
-    // PERBAIKAN: Estimasi lebar karakter yang lebih akurat untuk Arial 11pt
-    $charWidthMm = $fontPt * 0.55 * 0.3528;
+    // Estimasi lebar karakter Arial 11pt.
+    // 1 pt = 0.3528 mm; rata-rata char kapital Arial ~0.68 em.
+    // Nilai 0.68 lebih konservatif dibanding 0.55 agar teks kapital
+    // tidak dianggap "muat 1 baris" padahal visualnya wrap jadi 2 baris.
+    $charWidthMm = $fontPt * 0.68 * 0.3528;   // ~2.64 mm
     $maxChars = max(1, (int)floor($maxWidthMm / $charWidthMm));
-    
-    // Kurangi sedikit untuk memberi ruang
-    $maxChars = max(1, $maxChars - 2);
 
     // false = jangan memotong kata normal di tengah.
     $wrapped = wordwrap($text, $maxChars, "\n", false);
@@ -613,15 +615,15 @@ $maxRowSlots = 10;
             font-size: 10.5pt;
         }
 
+        /* PERBAIKAN 2: Kolom nama diperlebar sedikit ke 72mm dan
+           wrap visual dinonaktifkan agar konsisten dengan perhitungan
+           PHP (wrapItemName). Teks yang kepanjangan akan di-clip. */
         .name-col {
             left: 70mm;
-            width: 70mm;
-            overflow: visible;
+            width: 72mm;
+            overflow: hidden;
             text-align: left;
-            white-space: normal !important;
-            word-wrap: break-word;
-            overflow-wrap: break-word;
-            word-break: normal;
+            white-space: nowrap !important;
             text-overflow: clip;
         }
 
@@ -760,7 +762,9 @@ $maxRowSlots = 10;
     
     foreach ($details as $detail):
         $itemName = getItemNameWithRemarks($detail);
-        $nameLines = wrapItemName($itemName, 70, 11, 4);
+        // PERBAIKAN 2: maxWidthMm diturunkan ke 62mm (margin aman dari
+        // lebar kolom CSS 72mm) dan koefisien char dinaikkan di dalam fungsi.
+        $nameLines = wrapItemName($itemName, 62, 11, 4);
         $lineCount = count($nameLines);
         
         if ($totalSlots + $lineCount > $maxRowSlots) {
@@ -784,7 +788,7 @@ $maxRowSlots = 10;
         $totalSlots += $lineCount;
     endforeach;
 
-    // ===== PERBAIKIAN: Cetak dengan perhitungan posisi yang benar =====
+    // ===== PERBAIKAN: Cetak dengan perhitungan posisi yang benar =====
     $currentTop = $startTop;
     
     foreach ($allRows as $rowIndex => $rowData):
