@@ -65,7 +65,7 @@ function appIcon($name) {
     return $icons[$name] ?? '';
 }
 
-$canOtherInvoice = true;
+$canOtherInvoice = true; // Dipertahankan untuk fitur Edit OTHER_CUSTOMER existing.
 $today = date('Y-m-d');
 $start_date = parseInvoiceDate($_GET['start_date'] ?? '', $today);
 $end_date = parseInvoiceDate($_GET['end_date'] ?? '', $today);
@@ -535,11 +535,6 @@ mysqli_stmt_close($manualStmt);
             Invoice
         </h5>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <?php if ($canOtherInvoice): ?>
-        <a href="index.php?page=add_invoice_other_customer" class="btn-vs btn-primary">
-            <span class="app-icon"><?= appIcon('plus') ?></span> Add Invoice Other Customer
-        </a>
-        <?php endif; ?>
         <a href="index.php?page=add_invoice" class="btn-vs btn-success">
             <span class="app-icon"><?= appIcon('plus') ?></span>
             Create New Invoice
@@ -680,6 +675,12 @@ mysqli_stmt_close($manualStmt);
 									   title="Delete">
 										<span class="app-icon"><?= appIcon('delete') ?></span>
 									</a>
+                                    <?php else: ?>
+                                    <a class="btn-vs btn-danger btn-action"
+                                       href="modul/transaksi/delete_invoice.php?invoice_no=<?= urlencode($invoiceNo) ?>"
+                                       title="Delete Invoice Other Customer">
+                                        <span class="app-icon"><?= appIcon('delete') ?></span>
+                                    </a>
                                     <?php endif; ?>
 								</td>
                             <td class="text-bold text-blue"><?= h($invoiceNo) ?><?php if ($isOther): ?><br><small>OTHER CUSTOMER</small><?php endif; ?></td>
