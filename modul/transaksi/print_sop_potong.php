@@ -64,6 +64,13 @@ function displayMultilineText($value, $fallback = '-') {
 
     return nl2br(h($value), false);
 }
+function trimDecimalZerosPotong($value) {
+    return preg_replace_callback('/(?<![\d.,])(-?\d+)([.,])(\d+)(?![\d.,])/', function ($m) {
+        $decimal = rtrim($m[3], '0');
+        return $m[1] . ($decimal !== '' ? $m[2] . $decimal : '');
+    }, $value);
+}
+
 function displayTextWithZeroCheck($value, $fallback = '-') {
     $value = trim((string)($value ?? ''));
     
@@ -77,7 +84,7 @@ function displayTextWithZeroCheck($value, $fallback = '-') {
         return h($fallback);
     }
     
-    return h($value);
+    return h(trimDecimalZerosPotong($value));
 }
 function firstNonEmptyValue($row, $keys, $fallback = '') {
     foreach ($keys as $key) {
@@ -162,6 +169,8 @@ function formatBeratJenisWithMaterial($beratJenis, $inventoryName) {
     if ($beratJenis === '') {
         return '-';
     }
+
+    $beratJenis = trimDecimalZerosPotong($beratJenis);
 
     $prefix = getMaterialPrefixFromInventoryName($inventoryName);
 
@@ -387,7 +396,7 @@ header("Content-Type: text/html; charset=UTF-8");
                 </tr>
                 <tr><td class="label">Nat/Warna</td><td class="titik">:</td><td class="val"><?= displayText($warna_potong) ?></td></tr>
                 <tr><td class="label">Berat/Rol</td><td class="titik">:</td><td class="val"><?= formatBeratRolPotong($berat_rol_potong) ?></td></tr>
-                <tr><td class="label">Jarak Seal</td><td class="titik">:</td><td class="val"><?= displayTextWithZeroCheck($jarak_seal_potong) ?></td></tr>
+                <tr><td class="label">Jarak Seal</td><td class="titik">:</td><td class="val"><?= displayTextWithZeroCheck($jarak_seal_potong) ?><?= displayTextWithZeroCheck($jarak_seal_potong) !== '-' ? ' cm' : '' ?></td></tr>
                 <tr><td class="label">Kode</td><td class="titik">:</td><td class="val"><?= displayText(($detail['code_potong'] ?? '') !== '' ? $detail['code_potong'] : ($detail['code_rol'] ?? '')) ?></td></tr>
                 <tr><td class="label">Tgl Kirim</td><td class="titik">:</td><td class="val"><?= h($tgl_kirim) ?></td></tr>
             </table>
