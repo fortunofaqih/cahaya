@@ -1,5 +1,21 @@
 <?php
 /*
+ * REV13 UJI - AGING BERDASARKAN BULAN INVOICE (BUKAN TOP)
+ * BJT = invoice bulan laporan; 1-30 = bulan sebelumnya;
+ * 31-60 = dua bulan sebelumnya; 61-90 = tiga bulan sebelumnya;
+ * LEBIH = empat bulan atau lebih sebelum bulan laporan.
+ * Penagihan TOP/days tidak diubah; Formula 1, migration seeds,
+ * adjustment, RETURN dan TITIP REV11 tetap menggunakan REV12.
+ * Belum diuji terhadap database produksi; gunakan di localhost dulu.
+ */
+/*
+ * REV12 HISTORI - BATAS JATUH TEMPO (DIGANTIKAN OLEH REV13 UNTUK INVOICE)
+ * Due date == tanggal akhir laporan masuk 1-30 (hari keterlambatan 0),
+ * bukan BJT. Perubahan berlaku konsisten pada invoice utama, recovery,
+ * verifikasi, dan invoice historis. RULE TITIP REV11 dipertahankan.
+ * Formula 1, nominal transaksi, opening, retur, dan renderer tidak diubah.
+ */
+/*
  * INTEGRASI ALLOKASI RETUR BARU (NOV 2026+)
  * Tabel bayar_return_allocation adalah pemetaan, BUKAN mutasi tambahan.
  * Data tanpa pemetaan memakai perhitungan lama secara utuh.
@@ -801,21 +817,15 @@ foreach ($masterCustomers as $cid => $m) {
  * invoice_calc - cash - titip_used - retur_linked_invoice.
  *
  * RULE BUCKET FINAL:
- * Umur piutang dihitung dari BERAPA HARI invoice sudah melewati due_date
- * sampai tanggal akhir laporan ($asOfDate), BUKAN berdasarkan bulan invoice.
- *
- *   <= 0 hari  = BELUM JATUH TEMPO
- *   1 - 30     = 1-30 HARI
- *   31 - 60    = 31-60 HARI
- *   61 - 90    = 61-90 HARI
- *   > 90       = LEBIH
- *
- * Batas bucket sengaja FIX 30/60/90. Jangan mengikuti jumlah hari kalender
- * bulan (31/30/28), karena nama dan definisi laporan adalah umur tunggakan.
+ * REV13: Klasifikasi invoice berdasarkan SELISIH BULAN KALENDER.
+ *  0 bulan = BELUM JATUH TEMPO, 1 bulan = 1-30 HARI,
+ *  2 bulan = 31-60 HARI, 3 bulan = 61-90 HARI, >=4 bulan = LEBIH.
+ *  TOP/days hanya untuk penagihan, tidak mengubah bucket invoice.
+ *  Bucket historis migration baseline tetap berdasarkan snapshot resmi.
  */
-$bucket1Limit = 30;
-$bucket2Limit = 60;
-$bucket3Limit = 90;
+$bucket1Limit = 1;
+$bucket2Limit = 2;
+$bucket3Limit = 3;
 
 /*
  * Pisahkan sumber invoice, pembayaran dan retur. Filter Semua/Pelanggan/Kota/
@@ -824,7 +834,7 @@ $bucket3Limit = 90;
  */
 $sqlInvoiceRows = "
     SELECT hi.customer_id, hi.invoice_no, hi.invoice_date,
-           DATEDIFF(CAST(? AS DATE), DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+           PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM hi.invoice_date)) AS overdue_days,
            ROUND(COALESCE(SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
                                    ELSE COALESCE(di.subtotal, 0) END), 0), 0) AS gross
     FROM head_invoice hi
@@ -979,15 +989,15 @@ $sqlVerifiedCurrentNotDue = "
         SUM(ic.gross) AS gross_total,
         SUM(LEAST(GREATEST(COALESCE(pi.paid_total, 0), 0), ic.gross)) AS paid_total,
         SUM(GREATEST(ic.gross - COALESCE(pi.paid_total, 0), 0)) AS outstanding_total,
-        /* Klasifikasi bruto dan sisa invoice berdasarkan due_date aktual.
+        /* Klasifikasi bruto dan sisa invoice berdasarkan bulan invoice.
          * Ini mendukung invoice lunas yang sudah lewat jatuh tempo 1-30 hari,
          * selain invoice belum jatuh tempo yang telah ditangani sebelumnya. */
-        SUM(CASE WHEN DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days,0) DAY)) BETWEEN 1 AND 30
+        SUM(CASE WHEN PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM hi.invoice_date))  = 1
                  THEN ic.gross ELSE 0 END) AS gross_1_30,
-        SUM(CASE WHEN DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days,0) DAY)) BETWEEN 1 AND 30
+        SUM(CASE WHEN PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM hi.invoice_date))  = 1
                  THEN GREATEST(ic.gross - COALESCE(pi.paid_total,0),0) ELSE 0 END) AS outstanding_1_30,
         SUM(CASE WHEN pi.paid_total > ic.gross + 0.01 THEN 1 ELSE 0 END) AS overpaid_count,
-        SUM(CASE WHEN DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days,0) DAY) < ?
+        SUM(CASE WHEN DATE_FORMAT(hi.invoice_date, '%Y-%m') < DATE_FORMAT(CAST(? AS DATE), '%Y-%m')
                  THEN 1 ELSE 0 END) AS overdue_count,
         SUM(CASE WHEN EXISTS (
                 SELECT 1 FROM head_retur_invoice hri
@@ -1057,7 +1067,7 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
      * - invoice setelah migration baseline dihitung PER INVOICE;
      * - payment hanya mengurangi invoice_no yang benar-benar dipilih;
      * - retur hanya mengurangi invoice_no sumber retur;
-     * - outstanding diklasifikasikan memakai due_date invoice tersebut.
+     * - outstanding diklasifikasikan memakai bulan invoice tersebut.
      *
      * Dengan demikian payment/retur invoice historical tidak boleh memakan
      * invoice September lain yang belum jatuh tempo.
@@ -1155,7 +1165,7 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
                 hi.customer_id,
                 hi.invoice_no,
                 hi.invoice_date,
-                DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY) AS due_date,
+                hi.invoice_date AS due_date,
                 COALESCE(ic.gross, 0) AS gross,
                 COALESCE(pi.paid_total, 0) AS paid_total,
                 COALESCE(ri.return_total, 0) AS return_total,
@@ -1208,28 +1218,28 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
             customer_id,
             SUM(CASE
                 WHEN outstanding > 0
-                 AND DATEDIFF(?, due_date) BETWEEN 1 AND {$bucket1Limit}
+                 AND PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM due_date)) = 1
                 THEN outstanding ELSE 0 END
             ) AS b_1_30,
             SUM(CASE
                 WHEN outstanding > 0
-                 AND DATEDIFF(?, due_date) BETWEEN 31 AND {$bucket2Limit}
+                 AND PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM due_date)) = 2
                 THEN outstanding ELSE 0 END
             ) AS b_31_60,
             SUM(CASE
                 WHEN outstanding > 0
-                 AND DATEDIFF(?, due_date) BETWEEN 61 AND {$bucket3Limit}
+                 AND PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM due_date)) = 3
                 THEN outstanding ELSE 0 END
             ) AS b_61_90,
             SUM(CASE
                 WHEN outstanding < 0 THEN outstanding
                 WHEN outstanding > 0
-                 AND DATEDIFF(?, due_date) > {$bucket3Limit}
+                 AND PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM due_date)) >= 4
                 THEN outstanding ELSE 0 END
             ) AS b_lebih,
             SUM(CASE
                 WHEN outstanding > 0
-                 AND DATEDIFF(?, due_date) <= 0
+                 AND PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM due_date)) = 0
                 THEN outstanding ELSE 0 END
             ) AS belum_jatuh_tempo
         FROM post_invoice_recovery
@@ -1617,6 +1627,10 @@ pay_base AS (
         */
         0 AS is_legacy_target,
         CASE
+            /* KREDIT HISTORIS AKTIVASI: pembayaran negatif, tanpa uang keluar. */
+            WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) = 'HIST_CREDIT_ACTIVATE'
+            THEN COALESCE(db.bayar_amount, 0)
+
             /*
              * KOREKSI INVOICE - signed negatif dari detail_bayar.
              * Sebelumnya jatuh ke GREATEST(...,0) sehingga BAYAR = 0.
@@ -1725,6 +1739,7 @@ pay_base AS (
 
         CASE
             WHEN UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'RETURN'
+             AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'HIST_CREDIT_ACTIVATE'
              AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'CORRECTION'
              AND UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) <> 'OPENING'
              AND COALESCE(db.opening_id,0) = 0
@@ -1994,6 +2009,8 @@ SELECT
     COALESCE(db.opening_effect_piutang, 0) AS opening_effect_piutang,
     db.invoice_no,
     db.bayar_amount AS signed_bayar_amount,
+    db.cash_amount AS source_cash_amount,
+    db.titip_amount AS source_titip_amount,
     UPPER(COALESCE(NULLIF(TRIM(db.payment_source), ''), 'INVOICE')) AS payment_source,
     hi.invoice_no AS linked_invoice_no,
     hi.invoice_date AS linked_invoice_date,
@@ -2220,8 +2237,11 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
         $sourceCashDate = (string)($pr['cash_date'] ?? '');
 
         /*
-         * REV7: catat pasangan INVOICE/RETURN dalam nomor pembayaran yang sama.
-         * Digunakan hanya untuk mencegah normalisasi RETURN ganda.
+         * REV10: RETURN yang dipasangkan ke INVOICE maupun OPENING pada
+         * bayar_no sama adalah metode pelunasan, bukan kredit baru.
+         * OPENING hanya memenuhi syarat jika opening_effect_piutang=1,
+         * nominal positif, tanpa CASH/TITIP fisik pada kedua sisi.
+         * Ini hanya pengaman normalisasi bucket REV5, bukan Formula 1.
          */
         if (
             $paymentNo !== ''
@@ -2232,13 +2252,30 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
             if (!isset($migrationPaymentPair[$cid][$paymentNo])) {
                 $migrationPaymentPair[$cid][$paymentNo] = [
                     'invoice' => 0.0,
+                    'opening_return' => 0.0,
                     'return' => 0.0,
                 ];
             }
 
+            $sourceHasNoCashOrTitip = (
+                abs((float)($pr['source_cash_amount'] ?? 0)) <= 0.0001
+                && abs((float)($pr['source_titip_amount'] ?? 0)) <= 0.0001
+            );
             if ($paymentSource === 'INVOICE' && $signedBayarAmount > 0.0001) {
+                /* Pasangan INVOICE + RETURN existing tetap berlaku. */
                 $migrationPaymentPair[$cid][$paymentNo]['invoice'] += $signedBayarAmount;
-            } elseif ($paymentSource === 'RETURN' && $signedBayarAmount < -0.0001) {
+            } elseif (
+                $paymentSource === 'OPENING'
+                && $openingEffectPiutang === 1
+                && $signedBayarAmount > 0.0001
+                && $sourceHasNoCashOrTitip
+            ) {
+                $migrationPaymentPair[$cid][$paymentNo]['opening_return'] += $signedBayarAmount;
+            } elseif (
+                $paymentSource === 'RETURN'
+                && $signedBayarAmount < -0.0001
+                && $sourceHasNoCashOrTitip
+            ) {
                 $migrationPaymentPair[$cid][$paymentNo]['return'] += abs($signedBayarAmount);
             }
         }
@@ -2337,13 +2374,11 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
          * existing agar rule yang sudah benar tidak berubah.
          */
         if ($isBaselineInvoiceTarget && $linkedInvoiceDate !== '') {
-            $dueTs = strtotime(
-                $linkedInvoiceDate . ' +' . max($linkedInvoiceDays, 0) . ' days'
+            // REV13: month age from invoice date; TOP is collection-only.
+            $diffDays = (
+                ((int)substr($asOfDate, 0, 4) - (int)substr($linkedInvoiceDate, 0, 4)) * 12
+                + (int)substr($asOfDate, 5, 2) - (int)substr($linkedInvoiceDate, 5, 2)
             );
-            $asOfTs = strtotime($asOfDate);
-            $diffDays = ($dueTs !== false && $asOfTs !== false)
-                ? (int)floor(($asOfTs - $dueTs) / 86400)
-                : 0;
 
             if ($diffDays <= 0) {
                 $targetBucketKey = 'belum_jatuh_tempo';
@@ -2630,14 +2665,15 @@ if ($endDate > $bucketBaselineDate && !empty($bucketBaselineMap)) {
 }
 
 /*
- * REV7 TAHAP 1:
- * RETURN yang saling menutup dengan INVOICE pada bayar_no yang sama
- * tidak perlu dinormalisasi lagi sebagai residual bucket.
+ * REV10: RETURN yang telah digunakan melunasi INVOICE / OPENING dalam
+ * nomor bayar yang sama tidak dinormalisasi menjadi kredit umur baru.
+ * Tiap RETURN hanya boleh dipasangkan satu kali (batas min).
  */
 foreach ($migrationPaymentPair as $pairCid => $paymentRows) {
     foreach ($paymentRows as $pair) {
         $paired = min(
-            max((float)($pair['invoice'] ?? 0), 0.0),
+            max((float)($pair['invoice'] ?? 0), 0.0)
+                + max((float)($pair['opening_return'] ?? 0), 0.0),
             max((float)($pair['return'] ?? 0), 0.0)
         );
         if ($paired > 0.0001) {
@@ -4457,7 +4493,7 @@ foreach ($masterCustomers as $cid => $m) {
     ) {
         $settledBucketSql = "
             SELECT hi.invoice_date,
-                   DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+                   PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM hi.invoice_date)) AS overdue_days,
                    ROUND(COALESCE((
                        SELECT SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
                                        ELSE COALESCE(di.subtotal, 0) END)
@@ -4554,7 +4590,7 @@ foreach ($masterCustomers as $cid => $m) {
     ) {
         $verifyOldSettlementSql = "
             SELECT hi.invoice_date,
-                   DATEDIFF(?, DATE_ADD(hi.invoice_date, INTERVAL COALESCE(hi.days, 0) DAY)) AS overdue_days,
+                   PERIOD_DIFF(EXTRACT(YEAR_MONTH FROM CAST(? AS DATE)), EXTRACT(YEAR_MONTH FROM hi.invoice_date)) AS overdue_days,
                    ROUND(COALESCE((
                        SELECT SUM(CASE WHEN COALESCE(di.total, 0) > 0 THEN di.total
                                        ELSE COALESCE(di.subtotal, 0) END)
@@ -4659,6 +4695,109 @@ foreach ($masterCustomers as $cid => $m) {
         $bBelumJatuhTempo += $bucketReclassMap[$cid]['bjt_delta'];
     }
 
+    /* ============================================================
+     * REV9 - KOMPENSASI ROLLOVER KREDIT HISTORIS (SOURCE-GUARDED)
+     * ------------------------------------------------------------
+     * Rollover snapshot signed dapat memunculkan pasangan:
+     *   b_61_90 positif + b_lebih negatif
+     * walau pada snapshot awal kredit 1-30 sudah merupakan posisi
+     * neto. Keduanya hanya boleh dikompensasi ketika hubungan
+     * matematis dengan snapshot ASLI dapat dibuktikan sepenuhnya.
+     *
+     * Guard ini sengaja TIDAK menggunakan customer_id atau nominal.
+     * Berlaku setelah snapshot berumur >= 3 bulan, sehingga output
+     * closing Agustus, September, dan Oktober tetap identik.
+     * Tidak mengubah formula transaksi ataupun pembayaran/titip.
+     * Tidak diterapkan pada customer dengan reclass manual, retur
+     * kredit outstanding, atau titip yang masih tersisa.
+     *
+     * Ini normalisasi penyajian (zero-sum), BUKAN pelunasan baru.
+     * ============================================================ */
+    $rev9HistoricalOffset = 0.0;
+    $rev9BaselineAgeMonths = 0;
+    if ($useMigrationBaseline && $endDate > $bucketBaselineDate) {
+        $rev9BaselineAgeMonths =
+            ((int)date('Y', strtotime($endDate)) - (int)date('Y', strtotime($bucketBaselineDate))) * 12
+            + ((int)date('n', strtotime($endDate)) - (int)date('n', strtotime($bucketBaselineDate)));
+    }
+
+    if (
+        $useMigrationBaseline
+        && $rev9BaselineAgeMonths >= 3
+        && !isset($bucketReclassMap[$cid])
+        && (float)($bucketBaselineMap[$cid]['b_1_30'] ?? 0) < -0.01
+        && (float)($bucketBaselineMap[$cid]['b_lebih'] ?? 0) < -0.01
+        && abs((float)($bucketBaselineMap[$cid]['b_31_60'] ?? 0)) <= 0.01
+        && abs((float)($bucketBaselineMap[$cid]['b_61_90'] ?? 0)) <= 0.01
+        && (float)($bucketBaselineMap[$cid]['belum_jatuh_tempo'] ?? 0) > 0.01
+        && abs((float)$b1) <= 0.01
+        && abs((float)$b2) <= 0.01
+        && $b3 > 0.01
+        && $bLebih < -0.01
+        && $bBelumJatuhTempo >= -0.01
+        && abs((float)$unusedTitipEnd) <= 0.01
+        && abs((float)$unusedReturnCredit) <= 0.01
+        /* Pembuktian nilai bersih harus sama dengan kredit aged awal. */
+        && abs(
+            ((float)$b3 + (float)$bLebih)
+            - (float)$bucketBaselineMap[$cid]['b_1_30']
+        ) <= 0.01
+        /* Kredit LEBIH mentah tidak boleh lebih besar dari seed historis. */
+        && abs((float)$bLebih) <= abs((float)$bucketBaselineMap[$cid]['b_lebih']) + 0.01
+        /* Posisi sebelum kompensasi sudah wajib balance terhadap Formula 1. */
+        && abs(
+            (float)$b1 + (float)$b2 + (float)$b3
+            + (float)$bLebih + (float)$bBelumJatuhTempo - (float)$akhir
+        ) <= 0.01
+    ) {
+        $rev9HistoricalOffset = min(
+            (float)$b3,
+            abs((float)$bLebih),
+            abs((float)$bucketBaselineMap[$cid]['b_lebih'])
+        );
+        /* Perubahan harus zero-sum dan tidak pernah melampaui sumber. */
+        if ($rev9HistoricalOffset > 0.01) {
+            $b3 -= $rev9HistoricalOffset;
+            $bLebih += $rev9HistoricalOffset;
+        }
+    }
+
+    /* ============================================================
+     * REV11 - TITIP BARU BELUM TERPAKAI: BJT BULAN TERIMA, LEBIH SESUDAHNYA
+     * ============================================================
+     * Kebijakan Finance:
+     * - Titip yang baru bertambah dan masih tersisa di bulan laporan
+     *   ditempatkan sebagai kredit negatif di BELUM JATUH TEMPO.
+     * - Bulan berikutnya, bila tidak ada tambahan titip, kredit lama
+     *   tetap di LEBIH. Kolom TITIP tetap 0 (mengikuti movement existing).
+     * - Tidak mengubah formula saldo, pembayaran, retur, atau migration seed.
+     * - Hanya reklasifikasi zero-sum atas saldo titip positif terverifikasi.
+     * - Jika ada transaksi titip masuk + pakai bersamaan dan net movement
+     *   <= 0, tidak diasumsikan ada kredit baru tanpa identitas per deposit.
+     *   Ini sengaja konservatif agar tidak menebak alokasi pemakaian.
+     */
+    $rev11NewUnusedTitip = min(
+        max((float)$periodTitipMovement, 0.0),
+        max((float)$unusedTitipEnd, 0.0)
+    );
+
+    if (
+        !$isExactMigrationClosing
+        && !isset($bucketReclassMap[$cid])
+        && $rev11NewUnusedTitip > 0.0001
+        && abs((float)$periodTitip - (float)$periodTitipMovement) <= 0.01
+        && (float)$bLebih <= -$rev11NewUnusedTitip + 0.01
+        && abs(
+            (float)$b1 + (float)$b2 + (float)$b3
+            + (float)$bLebih + (float)$bBelumJatuhTempo
+            - (float)$akhir
+        ) <= 0.01
+    ) {
+        /* BJT menerima kredit baru; LEBIH melepas kredit yang sama. */
+        $bBelumJatuhTempo -= $rev11NewUnusedTitip;
+        $bLebih += $rev11NewUnusedTitip;
+    }
+
     $amounts = initAmountRow();
     $amounts['saldo_awal'] = $saldoAwal;
     $amounts['penjualan'] = $penjualanNeto;
@@ -4732,6 +4871,7 @@ foreach ($masterCustomers as $cid => $m) {
             'unused_titip_end' => (float)$c['unused_titip_end'],
             'b_lebih_source_based' => (float)$bLebihSourceBased,
             'b_lebih_residual' => (float)$bLebih,
+            'rev9_historical_offset' => (float)$rev9HistoricalOffset,
         ],
     ];
 }
