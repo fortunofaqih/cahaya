@@ -55,8 +55,8 @@ if (isset($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQU
                 'unit' => $row['unit'] ?? $row['Uom'] ?? '',
                 'Default' => (int)($row['Default'] ?? 0),
                 'is_default' => ($row['Default'] ?? 0) == 1 ? 'Checked' : 'Unchecked',
-                'Value' => (float)($row['Value'] ?? 0),
-                'value_roll' => (float)($row['Value'] ?? 0)
+                'Value' => (string)($row['Value'] ?? 0),
+                'value_roll' => (string)($row['Value'] ?? 0)
             ];
         }
         
@@ -140,6 +140,10 @@ $category_list = mysqli_query($conn, "SELECT categori_id, name FROM m_category O
 // ====================================================================
 // HANDLE POST (INSERT/UPDATE)
 // ====================================================================
+function inventoryUomDecimal($value) {
+    $text = trim((string)$value);
+    return preg_match('/^-?\d+(?:\.\d+)?$/D', $text) ? $text : (string)floatval($value);
+}
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action_form'])) {
     $action_form = $_POST['action_form'];
     $inventory_id = mysqli_real_escape_string($conn, trim($_POST['inventory_id'] ?? ''));
@@ -244,7 +248,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action_form'])) {
                 foreach ($uom_array as $uom) {
                     $unit = mysqli_real_escape_string($conn, $uom['unit'] ?? '');
                     $is_default = (isset($uom['is_default']) && $uom['is_default'] == 'Checked') ? 1 : 0;
-                    $value = floatval($uom['value_roll'] ?? 0);
+                    $value = inventoryUomDecimal($uom['value_roll'] ?? 0);
                     
                     if (!empty($unit)) {
                         mysqli_query($conn, "INSERT INTO m_inventory_uom (inventory_id, unit, `Default`, Value) 
@@ -286,7 +290,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action_form'])) {
                 foreach ($uom_array as $uom) {
                     $unit = mysqli_real_escape_string($conn, $uom['unit'] ?? '');
                     $is_default = (isset($uom['is_default']) && $uom['is_default'] == 'Checked') ? 1 : 0;
-                    $value = floatval($uom['value_roll'] ?? 0);
+                    $value = inventoryUomDecimal($uom['value_roll'] ?? 0);
                     
                     if (!empty($unit)) {
                         mysqli_query($conn, "INSERT INTO m_inventory_uom (inventory_id, unit, `Default`, Value) 
@@ -605,9 +609,9 @@ function generateInventoryId($conn, $inventory_name, $type) {
             background: white;
             z-index: 2;
         }
-        .sticky-col-aksi { left: 0; min-width: 85px; max-width: 85px; }
-        .sticky-col-id { left: 85px; min-width: 100px; max-width: 100px; }
-        .sticky-col-name { left: 185px; min-width: 180px; }
+        .sticky-col-aksi { left: 0; min-width: 155px; max-width: 155px; }
+        .sticky-col-id { left: 155px; min-width: 100px; max-width: 100px; }
+        .sticky-col-name { left: 255px; min-width: 180px; }
         .table-inventory th.sticky-col-aksi,
         .table-inventory th.sticky-col-id,
         .table-inventory th.sticky-col-name { z-index: 3; background: #e9ecef; }
@@ -842,6 +846,10 @@ function generateInventoryId($conn, $inventory_name, $type) {
                         data-inventory="<?= $jsonData ?>"
                         title="Copy"
                     ><i class="fa fa-copy"></i></button>
+                    <?php if (preg_match('/\b(?:PP|PE|HD)\s+POTONG\b/i', (string)($d['inventory_name'] ?? ''))): ?>
+                    <button type="button" class="btn btn-micro btn-primary js-inventory-copy-roll"
+                        data-inventory="<?= $jsonData ?>" title="Copy Roll">Copy Roll</button>
+                    <?php endif; ?>
                     <a href="index.php?page=inventory&action=delete&id=<?= urlencode((string)($d['inventory_id'] ?? '')) ?>" class="btn btn-micro btn-danger" onclick="return confirm(<?= $deleteConfirm ?>)" title="Hapus"><i class="fa fa-trash"></i></a>
                 </td>
                 <td class="sticky-col-id fw-bold text-secondary"><?= htmlspecialchars((string)($d['inventory_id'] ?? ''), ENT_QUOTES, 'UTF-8') ?></td>
@@ -1136,6 +1144,16 @@ document.addEventListener("DOMContentLoaded", function() {
             } catch (e) {
                 console.error('Gagal membaca data inventory untuk Copy:', e);
                 alert('Data inventory untuk Copy tidak valid.');
+            }
+        });
+    });
+
+    document.querySelectorAll('.js-inventory-copy-roll').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+            try {
+                showModalCopyRoll(JSON.parse(btn.getAttribute('data-inventory') || '{}'));
+            } catch (e) {
+                alert('Copy Roll gagal: ' + e.message);
             }
         });
     });
@@ -1459,7 +1477,7 @@ function loadInventoryUOM(inventoryId, errorLabel) {
     });
 }
 
-function showModalCopy(data) {
+function showModalCopy(data, rollUOMs) {
     ensureBootstrapModals();
 
     if (isModalOpen) return;
@@ -1479,7 +1497,8 @@ function showModalCopy(data) {
         // Tetap INSERT agar inventory sumber tidak berubah.
         document.getElementById('action_form').value = 'insert';
         document.getElementById('modalTitle').innerHTML =
-            '<i class="fa fa-copy"></i> Copy Inventory: ' + (data.inventory_name || '');
+            '<i class="fa fa-copy"></i> ' + (rollUOMs ? 'Copy Roll: ' : 'Copy Inventory: ');
+        document.getElementById('modalTitle').appendChild(document.createTextNode(data.inventory_name || ''));
 
         populateForm(data);
 
@@ -1504,7 +1523,13 @@ function showModalCopy(data) {
 
         selectedUOMs = [];
         document.getElementById('uom_data').value = '[]';
-        loadInventoryUOM(sourceInventoryId, 'Gagal menyalin data UOM');
+        if (rollUOMs) {
+            selectedUOMs = rollUOMs;
+            document.getElementById('uom_data').value = JSON.stringify(rollUOMs);
+            document.getElementById('form_uom_pack').value = data.uom_pack;
+        } else {
+            loadInventoryUOM(sourceInventoryId, 'Gagal menyalin data UOM');
+        }
 
         if (bootstrapModalInventory) {
             isModalOpen = true;
@@ -1520,6 +1545,71 @@ function showModalCopy(data) {
         alert('Error: ' + e.message);
         isModalOpen = false;
     }
+}
+
+// Decimal multiplication using integer digits: no rounding to two decimals.
+function rollDecimal(value) {
+    var text = String(value == null ? '' : value).trim();
+    if (!/^\d+(?:\.\d+)?$/.test(text) || !(Number(text) > 0)) {
+        throw new Error('P2, L, T dan Density harus berupa angka positif.');
+    }
+    return text.replace(/^0+(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+}
+
+function rollDecimalProduct(values) {
+    var integer = BigInt(1), scale = 0;
+    values.forEach(function(value) {
+        var parts = rollDecimal(value).split('.');
+        var frac = parts[1] || '';
+        integer *= BigInt(parts[0] + frac);
+        scale += frac.length;
+    });
+    var digits = integer.toString().padStart(scale + 1, '0');
+    return scale ? digits.slice(0, -scale) + '.' + digits.slice(-scale) : digits;
+}
+
+function buildCopyRoll(data, categoryOptions, units) {
+    var name = String(data.inventory_name || '').trim();
+    var material = name.match(/^\s*(PP|PE|HD)\s+POTONG\b/i);
+    if (!material) throw new Error('Copy Roll hanya untuk PP, PE atau HD POTONG.');
+    var dimensions = /\d+(?:\.\d+)?\s*[xX×]\s*\d+(?:\.\d+)?\s*[xX×]\s*\d+(?:\.\d+)?\s*CM\s*$/i;
+    if (!dimensions.test(name)) throw new Error('Format ukuran Inventory Name potong tidak dikenali.');
+    var p = rollDecimal(data.p2), l = rollDecimal(data.l), t = rollDecimal(data.t);
+    var density = rollDecimal(data.density);
+    var resin = material[1].toUpperCase();
+    var prefix = name.replace(dimensions, '').trim().replace(/^(PP|PE|HD)\s+POTONG\b/i, resin + ' ROLL');
+    var categoryName = String(data.category_name || data.category || '').trim().replace(/\bPOTONG\b/i, 'ROLL');
+    if (!/\bROLL\b/i.test(categoryName)) categoryName = resin + ' ROLL';
+    var category = Array.from(categoryOptions).find(function(opt) {
+        return opt.value && !opt.getAttribute('data-old-value') && normalizeText(opt.text) === normalizeText(categoryName);
+    });
+    if (!category) throw new Error('Category ' + categoryName + ' belum tersedia pada master kategori.');
+    ['KG','BAL','ROLL'].forEach(function(unit) {
+        if (units.indexOf(unit) === -1) throw new Error('UOM ' + unit + ' belum aktif di master UOM.');
+    });
+    var defaultUnit = ['KG','BAL','ROLL'].indexOf(data.uom_pack) >= 0 ? data.uom_pack : 'ROLL';
+    var weight = rollDecimalProduct([p,l,t,density,'0.001']);
+    var uoms = ['KG','BAL','ROLL'].map(function(unit) {
+        var value = unit === 'KG' ? '1' : weight;
+        return {Uom:unit, unit:unit, Default:unit === defaultUnit ? 1 : 0,
+            is_default:unit === defaultUnit ? 'Checked' : 'Unchecked', Value:value, value_roll:value};
+    });
+    // Inventory name retains the source thickness format (e.g. 0.0400).
+    var sourceThickness = name.match(dimensions)[0].split(/[xX×]/)[0].trim();
+    var result = Object.assign({}, data, {
+        inventory_name: prefix + ' ' + sourceThickness + 'X' + l + 'X' + p + ' M',
+        category: category.value, category_name: category.text,
+        quality: resin + ' ROLL', ukuran: l + 'X' + p + ' M', p:p, p2:'0',
+        internal_name: t + 'X' + l + 'X' + p + ' M' + resin,
+        catalog: t + ' X ' + l + ' X ' + p + ' M', nama_customer:prefix,
+        uom_pack:defaultUnit
+    });
+    return {data:result, uoms:uoms};
+}
+
+function showModalCopyRoll(data) {
+    var result = buildCopyRoll(data, document.getElementById('form_category').options, uomList);
+    showModalCopy(result.data, result.uoms);
 }
 
 function populateForm(data) {
@@ -1656,7 +1746,7 @@ function createUOMRow(existingData, idx) {
         row.innerHTML =
             '<td class="text-center"><input type="radio" name="default_uom" value="' + (idx || Date.now()) + '"' + (isDefault ? ' checked' : '') + '></td>' +
             '<td><select class="form-select form-select-sm uom-unit" style="width:120px">' + options + '</select></td>' +
-            '<td><input type="number" step="0.01" class="form-control form-control-sm uom-value" value="' + value + '" style="width:70px"></td>' +
+            '<td><input type="number" step="any" class="form-control form-control-sm uom-value" value="' + value + '" style="width:70px"></td>' +
             '<td class="text-center"><button type="button" class="btn btn-sm btn-danger" onclick="removeUOMRow(this)"><i class="fa fa-trash"></i></button></td>';
 
         var radio = row.querySelector('input[type="radio"]');
@@ -1758,7 +1848,7 @@ function applyUOMSelection() {
             var isDefault = radioInput ? radioInput.checked : false;
 
             var valueInput = rows[i].querySelector('.uom-value');
-            var value = valueInput ? parseFloat(valueInput.value) || 0 : 0;
+            var value = valueInput && valueInput.value !== '' ? valueInput.value : '0';
 
             uomData.push({
                 Uom: unit,
@@ -1892,6 +1982,7 @@ function exportInventory() {
 window.showModalTambah = showModalTambah;
 window.showModalEdit = showModalEdit;
 window.showModalCopy = showModalCopy;
+window.showModalCopyRoll = showModalCopyRoll;
 window.showUOMSelector = showUOMSelector;
 window.addUOMRow = addUOMRow;
 window.removeUOMRow = removeUOMRow;

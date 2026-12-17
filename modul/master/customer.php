@@ -1,6 +1,41 @@
 <?php
 // modul/master/customer.php
 
+// Request AJAX langsung ke file ini (tanpa render index.php).
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'check_customer_name') {
+    if (session_status() === PHP_SESSION_NONE) { session_start(); }
+    header('Content-Type: application/json; charset=UTF-8');
+    header('Cache-Control: no-store');
+    if (!isset($_SESSION['username'])) {
+        http_response_code(401);
+        echo json_encode(['ok' => false]);
+        exit;
+    }
+    try {
+        require __DIR__ . '/../../koneksi.php';
+        $name = trim((string)($_POST['customer'] ?? ''));
+        $exclude = trim((string)($_POST['exclude_id'] ?? ''));
+        $matches = [];
+        if ($name !== '') {
+            // Exact match setelah normalisasi: abaikan spasi, titik, koma dan kapitalisasi.
+            // Tidak menggunakan LIKE atau fuzzy matching.
+            $stmt = mysqli_prepare($conn, "SELECT customer_id, customer FROM m_customer WHERE BINARY LOWER(REGEXP_REPLACE(customer, '[[:space:].,]+', '')) = BINARY LOWER(REGEXP_REPLACE(?, '[[:space:].,]+', '')) AND REGEXP_REPLACE(?, '[[:space:].,]+', '') <> '' AND customer_id <> ? ORDER BY customer_id LIMIT 10");
+            if (!$stmt) { throw new RuntimeException('Prepare failed'); }
+            mysqli_stmt_bind_param($stmt, 'sss', $name, $name, $exclude);
+            if (!mysqli_stmt_execute($stmt)) { throw new RuntimeException('Execute failed'); }
+            mysqli_stmt_bind_result($stmt, $matchId, $matchName);
+            while (mysqli_stmt_fetch($stmt)) { $matches[] = ['id' => $matchId, 'name' => $matchName]; }
+            mysqli_stmt_close($stmt);
+        }
+        echo json_encode(['ok' => true, 'matches' => $matches], JSON_INVALID_UTF8_SUBSTITUTE);
+    } catch (Throwable $e) {
+        error_log('Customer duplicate check: ' . $e->getMessage());
+        http_response_code(500);
+        echo json_encode(['ok' => false]);
+    }
+    exit;
+}
+
 if (!isset($_SESSION['username'])) {
     echo "<script>window.location.href='../../login.php';</script>";
     exit;
@@ -42,6 +77,10 @@ function postTextNullable($conn, $key) {
         return null;
     }
     return mysqli_real_escape_string($conn, $value);
+}
+
+function customerCodeOptions() {
+    return explode('|', 'BADUNG|BALI|BANDUNG|BANDUNG BARAT|BANGKALAN|BANGLI|BANJARNEGARA|BANTUL|BANYUMAS|BANYUWANGI|BATANG|BEKASI|BLITAR|BLORA|BOGOR|BOJONEGORO|BONDOWOSO|BOYOLALI|BREBES|BUKALAPAK|BULELENG|CIAMIS|CIANJUR|CILACAP|CIREBON|DEMAK|DENPASAR|DINAS|GARUT|GRESIK|GROBOGAN|GUNUNG KIDUL|INDOFOOD|INDRAMAYU|INDUSTRI|JAKARTA SELATAN|JAKARTA TIMUR|JEMBER|JOMBANG|KARANGANYAR|KARANGASEM|KEBUMEN|KEDIRI|KENDAL|KLATEN|KLUNGKUNG|KUDUS|KULON PROGO|KUNINGAN|LAMONGAN|LUAR PULAU|LUMAJANG|MADIUN|MAGELANG|MAGETAN|MAJALENGKA|MALANG|MOJOKERTO|NGANJUK|NGAWI|PAMEKASAN|PANDEGLANG|PASURUAN|PATI|PEKALONGAN|PEMALANG|PERORANGAN|PETER FELIX|PONOROGO|PROBOLINGGO|PURBALINGGA|PURWAKARTA|PURWOREJO|REMBANG|SALATIGA|SAMPANG|SEMARANG|SERANG|SIDOARJO|SITUBONDO|SLEMAN|SRAGEN|SUBANG|SUKABUMI|SUKOHARJO|SUMEDANG|SUMENEP|SURABAYA|SURAKARTA|TABANAN|TASIKMALAYA|TEGAL|TEMANGGUNG|TUBAN|TULUNGAGUNG|WONOGIRI|WONOSOBO|YOGYAKARTA');
 }
 
 function currentMonthYearLabel() {
@@ -119,22 +158,7 @@ function getSalesOptions($conn, $selected_id = '') {
 // FUNGSI GET AREA OPTIONS
 // ----------------------------------------------------
 // ----------------------------------------------------
-function getAreaOptions($conn, $selected_kode = '') {
-    $query = mysqli_query($conn, "SELECT id, area, area_description, kode FROM m_area ORDER BY area ASC");
-    $options = '<option value="">-- Pilih Area --</option>';
-    while ($row = mysqli_fetch_assoc($query)) {
-        // Berikan fallback string kosong jika nilai kolom bernilai NULL
-        $kode = $row['kode'] ?? '';
-        $area = $row['area'] ?? '';
-        $desc = $row['area_description'] ?? '';
 
-        $selected = ($selected_kode == $kode) ? 'selected' : '';
-        
-        $options .= '<option value="' . h($kode) . '" data-area="' . h($area) . '" ' . $selected . '>' 
-                    . h($kode) . ' - ' . h($area) . ' (' . h($desc) . ')</option>';
-    }
-    return $options;
-}
 
 // ----------------------------------------------------
 // LOGIC BACKEND (INSERT, UPDATE, DELETE)
@@ -178,7 +202,20 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && !isset($_POST['btn_search'])) {
     $email                  = postTextDash($conn, 'email');
 
     $old_code               = postText($conn, 'old_code');
-    $area_code              = postText($conn, 'area_code');
+    $area_raw = trim((string)($_POST['area_code'] ?? ''));
+    // Pertahankan kode lama hanya jika tidak diubah pada edit.
+    $legacy_unchanged = false;
+    if ($action_form === 'update' && $area_raw !== '' && !in_array($area_raw, customerCodeOptions(), true)) {
+        $legacy_query = mysqli_query($conn, "SELECT area_code FROM m_customer WHERE customer_id='$id'");
+        $legacy_row = $legacy_query ? mysqli_fetch_assoc($legacy_query) : null;
+        $legacy_unchanged = $legacy_row && $legacy_row['area_code'] === $area_raw;
+    }
+    if ($area_raw !== '' && !in_array($area_raw, customerCodeOptions(), true) && !$legacy_unchanged) {
+        $_SESSION['alert'] = "<div class='alert alert-danger p-1 mb-1 small style-crystal'>Code tidak valid!</div>";
+        echo "<script>window.location.href='index.php?page=customer';</script>";
+        exit;
+    }
+    $area_code = mysqli_real_escape_string($conn, $area_raw);
     $effective_date_area    = monthYearToSqlDateValue($_POST['effective_date_area'] ?? '');
     $remark_area            = postText($conn, 'remark_area');
     $sales_id               = postText($conn, 'sales_id');
@@ -297,7 +334,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
     .table-crystal-report {
         font-family: "Segoe UI", Tahoma, Arial, sans-serif !important;
         font-size: 11px !important;
-        border-collapse: collapse !important;
+        border-collapse: separate !important;
+        border-spacing: 0;
         width: 100%;
     }
     .table-crystal-report th {
@@ -308,6 +346,14 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
         padding: 2px 4px !important;
         border: 1px solid #c0cddb !important;
         white-space: nowrap !important;
+    }
+    .table-crystal-report thead th {
+        position: sticky;
+        top: 0;
+        z-index: 4 !important;
+    }
+    .table-crystal-report thead th:nth-child(-n+5) {
+        z-index: 5 !important;
     }
     .table-crystal-report td {
         padding: 1px 4px !important;
@@ -355,6 +401,26 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
     .select2-dropdown {
         font-size: 11px !important;
     }
+
+    /* Freeze Aksi sampai City; offset mengikuti lebar kolom aktual. */
+    #customerTable tr > :nth-child(-n+5):not([colspan]) {
+        position: sticky;
+    }
+    #customerTable tbody tr > :nth-child(-n+5):not([colspan]) {
+        background: #fff;
+        z-index: 2;
+    }
+    #customerTable tr > :nth-child(1):not([colspan]) { left: 0 !important; }
+    #customerTable tr > :nth-child(2):not([colspan]) { left: var(--freeze-2, 50px) !important; }
+    #customerTable tr > :nth-child(3):not([colspan]) { left: var(--freeze-3, 130px) !important; }
+    #customerTable tr > :nth-child(4):not([colspan]) { left: var(--freeze-4, 280px) !important; }
+    #customerTable tr > :nth-child(5):not([colspan]) { left: var(--freeze-5, 460px) !important; box-shadow: 2px 0 3px rgba(0,0,0,.15); }
+    @media print {
+        #customerTable tr > :nth-child(-n+5) { position: static !important; }
+    }
+    #customerDuplicateWarning { z-index: 11000; position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); padding: 16px; }
+    #customerDuplicateWarning[hidden] { display: none !important; }
+    #customerDuplicateWarning .warning-panel { width: 420px; max-width: 100%; background: white; border-radius: 8px; padding: 22px; box-shadow: 0 8px 30px rgba(0,0,0,.25); }
 </style>
 
 <!-- Include Select2 CSS & JS -->
@@ -406,8 +472,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
     </div>
 </div>
 
-<div class="table-responsive" style="max-height: 540px; overflow-y: auto; border: 1px solid #c0cddb;">
-    <table class="table-crystal-report table-striped">
+<div class="table-responsive" style="max-height: 540px; overflow: auto; border: 1px solid #c0cddb;">
+    <table id="customerTable" class="table-crystal-report table-striped">
         <thead>
             <tr>
                 <th class="d-print-none" style="position: sticky; left: 0; background: #f0f4f8; z-index: 3; width: 50px;">Aksi</th>
@@ -421,7 +487,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
                 <th>Phone</th>
                 <th style="text-align: right;">Credit Limit</th>
                 <th>Email</th>
-                <th>Area</th>
+                <th>Code</th>
                 <th>Sales</th>
                 <th>Type</th>
                 <th>Parent</th>
@@ -435,9 +501,9 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
             <?php
             $query_list = mysqli_query($conn, "SELECT * FROM m_customer $where_clause ORDER BY customer_id DESC");
             if (!$query_list) {
-                echo "<tr><td colspan='25' class='text-center text-danger py-1'>Error Query: ".mysqli_error($conn)."</td></tr>";
+                echo "<tr><td colspan='19' class='text-center text-danger py-1'>Error Query: ".mysqli_error($conn)."</td></tr>";
             } elseif (mysqli_num_rows($query_list) == 0) {
-                echo "<tr><td colspan='25' class='text-center text-muted py-1'>Tidak ada data customer ditemukan.</td></tr>";
+                echo "<tr><td colspan='19' class='text-center text-muted py-1'>Tidak ada data customer ditemukan.</td></tr>";
             } else {
                 while ($d = mysqli_fetch_assoc($query_list)) {
                 ?>
@@ -498,6 +564,16 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
             <div class="modal-header bg-secondary text-white py-1 shadow-sm">
                 <span class="modal-title fw-bold" id="modalTitle" style="font-size:11px;"><i class="fa fa-edit"></i> Form Master Customer</span>
                 <button type="button" class="btn-close btn-close-white" style="font-size:9px; padding: 4px;" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div id="customerDuplicateWarning" hidden role="alertdialog" aria-modal="true" aria-labelledby="customerWarningTitle">
+                <div class="warning-panel text-center">
+                    <div class="text-warning mb-2" style="font-size:36px"><i class="fa fa-exclamation-triangle"></i></div>
+                    <h5 id="customerWarningTitle">Nama Customer Sudah Terdaftar</h5>
+                    <p id="customerWarningMessage" class="mb-2"></p>
+                    <div id="customerWarningMatches" class="small text-secondary mb-3" style="max-height:120px;overflow:auto;white-space:pre-line"></div>
+                    <p class="small">Nama yang sama belum tentu customer yang sama. Anda tetap dapat melanjutkan pengisian dan menyimpan data.</p>
+                    <button type="button" id="customerWarningClose" class="btn btn-warning btn-sm px-4">OK, Lanjutkan</button>
+                </div>
             </div>
             <form id="formCustomer" method="POST" action="index.php?page=customer">
                 <input type="hidden" name="action_form" id="action_form" value="insert">
@@ -561,9 +637,12 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
                             <div class="border-top pt-2 mt-2">
                                 <h6 class="fw-bold text-primary mb-2"><i class="fa fa-map-marker"></i> Area Management</h6>
                                 <div class="mb-2">
-                                    <label class="form-label fw-bold mb-0 text-secondary">Kode Area</label>
+                                    <label class="form-label fw-bold mb-0 text-secondary" for="form_area_code">Code</label>
                                     <select name="area_code" id="form_area_code" class="form-select form-select-sm select2-area" style="width: 100%;">
-                                        <?= getAreaOptions($conn, '') ?>
+                                        <option value=""></option>
+                                        <?php foreach (customerCodeOptions() as $optionCode): ?>
+                                            <option value="<?= h($optionCode) ?>"><?= h($optionCode) ?></option>
+                                        <?php endforeach; ?>
                                     </select>
                                 </div>
                                 <div class="mb-2">
@@ -692,18 +771,84 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_search'])) {
 
 <script>
 var bootstrapModal;
+var customerCheckVersion = 0;
+var customerLastChecked = '';
+var customerWarningReturnFocus = null;
+function resetCustomerNameCheck() {
+    customerCheckVersion++;
+    customerLastChecked = '';
+    document.getElementById('customerDuplicateWarning').hidden = true;
+}
+function closeCustomerWarning() {
+    document.getElementById('customerDuplicateWarning').hidden = true;
+    if (customerWarningReturnFocus && document.contains(customerWarningReturnFocus)) customerWarningReturnFocus.focus();
+}
+function initCustomerFreeze() {
+    var table = document.getElementById('customerTable');
+    if (!table) return;
+    var cells = Array.from(table.tHead.rows[0].cells).slice(0,5);
+    function update() {
+        var left = 0;
+        cells.forEach(function(cell,i) {
+            table.style.setProperty('--freeze-' + (i+1), left + 'px');
+            left += cell.getBoundingClientRect().width;
+        });
+    }
+    update();
+    window.addEventListener('resize', update);
+    if (typeof ResizeObserver !== 'undefined') {
+        var observer = new ResizeObserver(update);
+        cells.forEach(function(cell) { observer.observe(cell); });
+    }
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(update);
+}
+async function checkCustomerDuplicate() {
+    var input = document.getElementById('form_customer');
+    var name = input.value.trim();
+    var exclude = document.getElementById('action_form').value === 'update' ? document.getElementById('form_id').value : '';
+    var normalizedName = name.toLowerCase().replace(/[\s.,]+/g, '');
+    var key = JSON.stringify([normalizedName, exclude]);
+    if (!normalizedName || key === customerLastChecked) return;
+    var version = ++customerCheckVersion;
+    try {
+        var response = await fetch('modul/master/customer.php?ajax=check_customer_name', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            body: new URLSearchParams({customer:name, exclude_id:exclude})
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        var result = await response.json();
+        if (!result.ok) throw new Error('Duplicate check failed');
+        if (version !== customerCheckVersion || input.value.trim() !== name || !document.getElementById('modalCustomer').classList.contains('show')) return;
+        customerLastChecked = key;
+        if (!result.matches.length) return;
+        customerWarningReturnFocus = document.activeElement;
+        document.getElementById('customerWarningMessage').textContent = 'Nama "' + name + '" sudah ditemukan di database.';
+        document.getElementById('customerWarningMatches').textContent = result.matches.map(function(row) { return row.id + ' - ' + row.name; }).join('\n');
+        document.getElementById('customerDuplicateWarning').hidden = false;
+        document.getElementById('customerWarningClose').focus();
+    } catch (err) {
+        console.warn('Pengecekan nama customer gagal:', err);
+    }
+}
 
 document.addEventListener("DOMContentLoaded", function() {
     bootstrapModal = new bootstrap.Modal(document.getElementById('modalCustomer'));
+    initCustomerFreeze();
+    document.getElementById('form_customer').addEventListener('blur', checkCustomerDuplicate);
+    document.getElementById('form_customer').addEventListener('input', function() { customerCheckVersion++; });
+    document.getElementById('customerWarningClose').addEventListener('click', closeCustomerWarning);
+    document.getElementById('customerDuplicateWarning').addEventListener('keydown', function(e) {
+        if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); if (e.key === 'Escape') closeCustomerWarning(); }
+    });
+    document.getElementById('modalCustomer').addEventListener('hide.bs.modal', resetCustomerNameCheck);
     
-    // Initialize Select2 untuk Area
     $('.select2-area').select2({
         dropdownParent: $('#modalCustomer'),
-        placeholder: "-- Pilih Area --",
+        placeholder: "-- Pilih Code --",
         allowClear: true,
         width: '100%'
     });
-    
+
     // Initialize Select2 untuk Sales
     $('.select2-sales').select2({
         dropdownParent: $('#modalCustomer'),
@@ -837,6 +982,7 @@ function toggleAutoId(checkboxElement) {
 }
 
 function showModalTambah() {
+    resetCustomerNameCheck();
     document.getElementById('formCustomer').reset();
     document.getElementById('action_form').value = 'insert';
     document.getElementById('modalTitle').innerHTML = '<i class="fa fa-plus-circle text-primary"></i> Create New Master Customer';
@@ -852,6 +998,7 @@ function showModalTambah() {
     document.getElementById('form_is_active').checked = true;
     
     // Reset select2 values
+    $('#form_area_code option[data-legacy]').remove();
     $('#form_area_code').val('').trigger('change');
     $('#form_sales_id').val('').trigger('change');
     $('#form_parent_id').val('').trigger('change');
@@ -862,6 +1009,7 @@ function showModalTambah() {
 }
 
 function showModalEdit(dataObj) {
+    resetCustomerNameCheck();
     document.getElementById('formCustomer').reset();
     document.getElementById('action_form').value = 'update';
     document.getElementById('modalTitle').innerHTML = '<i class="fa fa-edit text-warning"></i> Modify Customer Asset: ' + dataObj.customer;
@@ -886,7 +1034,13 @@ function showModalEdit(dataObj) {
     document.getElementById('form_old_code').value = dataObj.old_code;
     
     // Area fields
-    $('#form_area_code').val(dataObj.area_code || '').trigger('change');
+    var areaSelect = $('#form_area_code');
+    areaSelect.find('option[data-legacy]').remove();
+    var savedArea = dataObj.area_code || '';
+    if (savedArea && !areaSelect.find('option').filter(function() { return this.value === savedArea; }).length) {
+        areaSelect.append($(new Option(savedArea + ' (kode lama)', savedArea)).attr('data-legacy', '1'));
+    }
+    areaSelect.val(savedArea).trigger('change');
     document.getElementById('form_effective_date_area').value = formatMonthYear(dataObj.effective_date_area || '');
     document.getElementById('form_remark_area').value = dataObj.remark_area || '';
     
